@@ -4,6 +4,11 @@ All notable changes to `prism` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-09
+
+### Fixed
+* Changed generated Godot 4 3D slice-sheet `.import` sidecars in `Prism::Bake::GodotImport` from `importer="texture_3d"` to Godot 4's native `importer="3d_texture"` (`ResourceImporterLayeredTexture`) so `godot --headless --import` natively produces `CompressedTexture3D` (`.ctex3d`).
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

@@ -20,7 +20,7 @@ describe Prism::Bake::Baker do
     end
   end
 
-  it "bakes 3D nebula_volume into a tiled slice-sheet PNG with Godot 4 texture_3d .import" do
+  it "bakes 3D nebula_volume into a tiled slice-sheet PNG with Godot 4 3d_texture .import" do
     with_temp_dir do |dir|
       res = Prism.bake_preset(
         "nebula_volume",
@@ -39,7 +39,7 @@ describe Prism::Bake::Baker do
       info.height.should eq(64)
 
       imp = File.read(res.import_path.not_nil!)
-      imp.should contain("importer=\"texture_3d\"")
+      imp.should contain("importer=\"3d_texture\"")
       imp.should contain("type=\"CompressedTexture3D\"")
       imp.should contain("slices/horizontal=4")
       imp.should contain("slices/vertical=4")

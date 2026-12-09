@@ -62,7 +62,7 @@ module Prism
 
         content = String.build do |io|
           io << "[remap]\n\n"
-          io << "importer=\"texture_3d\"\n"
+          io << "importer=\"3d_texture\"\n"
           io << "type=\"CompressedTexture3D\"\n"
           io << "metadata={\n"
           io << "\"vram_texture\": #{vram_compress ? "true" : "false"}\n"
