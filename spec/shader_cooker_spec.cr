@@ -1,0 +1,98 @@
+require "./spec_helper"
+
+describe Prism::Shader::Cooker do
+  it "resolves #include directives, overrides constants, folds branches & ternaries, and strips dead helpers" do
+    with_temp_dir do |dir|
+      inc_dir = File.join(dir, "include")
+      Dir.mkdir_p(inc_dir)
+      File.write(File.join(inc_dir, "common.gdshaderinc"), <<-GD)
+        float used_helper(float x) {
+        \treturn x * 2.0;
+        }
+        GD
+
+      src = <<-GD
+        shader_type spatial;
+        #include "common.gdshaderinc"
+
+        uniform bool use_baked_vfx_tex = false;
+        uniform sampler2D vfx_noise_tex;
+
+        float dead_leaf(vec2 p) {
+        \treturn fract(sin(dot(p, vec2(12.9, 78.2))) * 43758.5);
+        }
+
+        float dead_fbm(vec2 p) {
+        \treturn dead_leaf(p) * 0.5 + dead_leaf(p * 2.0) * 0.5;
+        }
+
+        void fragment() {
+        \tconst int STEPS = 18;
+        \tfloat val = use_baked_vfx_tex
+        \t\t? texture(vfx_noise_tex, UV).r
+        \t\t: dead_fbm(UV);
+        \tif (use_baked_vfx_tex) {
+        \t\tfloat extra = texture(vfx_noise_tex, UV * 2.0).g;
+        \t\tval += extra * 0.25;
+        \t} else {
+        \t\tval += dead_fbm(UV * 3.0);
+        \t}
+        \tif (!use_baked_vfx_tex) {
+        \t\tval *= 0.5;
+        \t}
+        \tALBEDO = vec3(used_helper(val) / float(STEPS));
+        }
+        GD
+
+      opts = Prism::Shader::CookOptions.new(
+        include_paths: [inc_dir],
+        defines: {"STEPS" => "10"},
+        specialize_uniforms: {"use_baked_vfx_tex" => true},
+        strip_dead_helpers: true
+      )
+
+      cooked, folded, stripped = Prism::Shader::Cooker.cook_source(src, File.join(dir, "test.gdshader"), opts)
+      folded.should eq(["use_baked_vfx_tex"])
+      stripped.should contain("dead_fbm")
+      stripped.should contain("dead_leaf")
+
+      cooked.should contain("const int STEPS = 10;")
+      cooked.should contain("float used_helper(float x)")
+      cooked.should_not contain("#include")
+      cooked.should_not contain("use_baked_vfx_tex")
+      cooked.should_not contain("dead_fbm")
+      cooked.should_not contain("dead_leaf")
+      cooked.should contain("texture(vfx_noise_tex, UV).r")
+      cooked.should_not contain("val *= 0.5")
+    end
+  end
+
+  it "preserves lexical blocks when kept branches declare local variables multiple times" do
+    src = <<-GD
+      shader_type spatial;
+      uniform bool use_baked_hyperspace_tex = false;
+      uniform sampler2D tex;
+      void fragment() {
+      \tfloat a = 0.0;
+      \tif (use_baked_hyperspace_tex) {
+      \t\tfloat u_cyl = UV.x;
+      \t\ta += texture(tex, vec2(u_cyl, UV.y)).r;
+      \t} else {
+      \t\ta += 0.1;
+      \t}
+      \tif (use_baked_hyperspace_tex) {
+      \t\tfloat u_cyl = UV.y;
+      \t\ta += texture(tex, vec2(u_cyl, UV.x)).g;
+      \t}
+      \tALBEDO = vec3(a);
+      }
+      GD
+
+    opts = Prism::Shader::CookOptions.new(specialize_uniforms: {"use_baked_hyperspace_tex" => true})
+    cooked, _folded, _stripped = Prism::Shader::Cooker.cook_source(src, "hyper.gdshader", opts)
+    cooked.should_not contain("use_baked_hyperspace_tex")
+    # Both scoped blocks keep braces so `u_cyl` does not collide in GLSL
+    cooked.scan(/float u_cyl/).size.should eq(2)
+    cooked.scan(/^\s*\{\s*$/m).size.should eq(2)
+  end
+end

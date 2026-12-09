@@ -1,0 +1,20 @@
+name: prism
+version: 0.1.0
+authors:
+  - Sean Beck <spbeck@gmail.com>
+
+description: |
+  Pure-Crystal shader optimizer, static GPU budget auditor, offline procedural noise/volume baker, and physical atmosphere LUT precomputer targeting Godot 4.
+
+targets:
+  prism:
+    main: src/cli.cr
+
+crystal: ">= 1.14.0"
+
+license: MIT
+
+dependencies:
+  luster:
+    github: spcbeck/luster
+    version: ~> 0.7.0

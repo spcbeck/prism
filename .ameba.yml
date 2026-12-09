@@ -1,0 +1,56 @@
+Globs:
+  - src/**/*.cr
+  - spec/**/*.cr
+
+Metrics/CyclomaticComplexity:
+  Enabled: false
+
+Lint/NotNil:
+  Excluded:
+    - spec/**/*.cr
+
+Naming/BlockParameterName:
+  AllowedNames:
+    [
+      a,
+      b,
+      c,
+      d,
+      e,
+      f,
+      g,
+      h,
+      i,
+      j,
+      k,
+      m,
+      n,
+      p,
+      r,
+      s,
+      t,
+      u,
+      v,
+      w,
+      x,
+      y,
+      z,
+      ch,
+      dx,
+      dy,
+      dz,
+      gx,
+      gy,
+      ex,
+      id,
+      io,
+      k1,
+      k2,
+      v1,
+      v2,
+      mu,
+      px,
+      py,
+      pz,
+      uv,
+    ]
