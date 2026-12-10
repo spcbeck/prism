@@ -6,7 +6,32 @@ module Prism
   end
 
   module NoiseMath
-    TWO_PI = ::Math::PI * 2.0
+    TWO_PI    = ::Math::PI * 2.0
+    INV_SQRT2 = 0.7071067811865476
+
+    private GRAD2_LUT = Array({Float64, Float64}).new(32) do |i|
+      ang = TWO_PI * i.to_f64 / 32.0
+      {::Math.cos(ang), ::Math.sin(ang)}
+    end
+
+    private GRAD3_LUT = [
+      {INV_SQRT2, INV_SQRT2, 0.0},
+      {-INV_SQRT2, INV_SQRT2, 0.0},
+      {INV_SQRT2, -INV_SQRT2, 0.0},
+      {-INV_SQRT2, -INV_SQRT2, 0.0},
+      {INV_SQRT2, 0.0, INV_SQRT2},
+      {-INV_SQRT2, 0.0, INV_SQRT2},
+      {INV_SQRT2, 0.0, -INV_SQRT2},
+      {-INV_SQRT2, 0.0, -INV_SQRT2},
+      {0.0, INV_SQRT2, INV_SQRT2},
+      {0.0, -INV_SQRT2, INV_SQRT2},
+      {0.0, INV_SQRT2, -INV_SQRT2},
+      {0.0, -INV_SQRT2, -INV_SQRT2},
+      {INV_SQRT2, INV_SQRT2, 0.0},
+      {-INV_SQRT2, INV_SQRT2, 0.0},
+      {0.0, -INV_SQRT2, INV_SQRT2},
+      {0.0, -INV_SQRT2, -INV_SQRT2},
+    ]
 
     def self.fract(x : Float64) : Float64
       x - x.floor
@@ -14,7 +39,11 @@ module Prism
 
     def self.wrap_int(x : Int32, period : Int32) : Int32
       return 0 if period <= 0
-      ((x % period) + period) % period
+      if (period & (period - 1)) == 0
+        x & (period - 1)
+      else
+        ((x % period) + period) % period
+      end
     end
 
     def self.wrap_f(x : Float64, period : Float64) : Float64
@@ -49,8 +78,7 @@ module Prism
       wx = wrap_f(cx, px)
       wy = wrap_f(cy, py)
       rx, _ = hash22(wx, wy)
-      ang = rx * TWO_PI
-      {::Math.cos(ang), ::Math.sin(ang)}
+      GRAD2_LUT.unsafe_fetch((rx * 32.0).to_i32 & 31)
     end
 
     def self.gnoise2_periodic_aniso(u : Float64, v : Float64, period_x : Float64, period_y : Float64) : Float64
@@ -451,17 +479,9 @@ module Prism
     end
 
     private def self.grad3_vec(ix : Int32, iy : Int32, iz : Int32) : {Float64, Float64, Float64}
-      rx, ry, rz = hash33(ix, iy, iz)
-      gx = rx * 2.0 - 1.0
-      gy = ry * 2.0 - 1.0
-      gz = rz * 2.0 - 1.0
-      len = ::Math.sqrt(gx * gx + gy * gy + gz * gz)
-      if len > 1e-8
-        inv = 1.0 / len
-        {gx * inv, gy * inv, gz * inv}
-      else
-        {1.0, 0.0, 0.0}
-      end
+      n = ix.to_u32 &* 374761393_u32 &+ iy.to_u32 &* 668265263_u32 &+ iz.to_u32 &* 1274126177_u32
+      n = (n ^ (n >> 13)) &* 1274126177_u32
+      GRAD3_LUT.unsafe_fetch(((n ^ (n >> 16)) & 15_u32).to_i32)
     end
 
     private def self.grad3_dot(ix : Int32, iy : Int32, iz : Int32, dx : Float64, dy : Float64, dz : Float64) : Float64

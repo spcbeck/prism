@@ -4,6 +4,14 @@ All notable changes to `prism` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-10
+
+### Added
+* **Volumetric raymarch helpers (`Prism::Volume::Baker`):** Exposed `march_optical_depth` and `march_transmittance` helpers alongside procedural curl3 noise and baker channel post-processing refinements.
+
+### Fixed
+* **Dependencies:** Bumped `luster` requirement to `~> 0.8.0`.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added

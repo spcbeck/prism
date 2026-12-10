@@ -143,4 +143,17 @@ describe Prism::Volume::Baker do
       File.read(res.import_paths[0]).should contain("importer=\"3d_texture\"")
     end
   end
+
+  it "wraps POT and non-POT NoiseMath.wrap_int identically and matches march_transmittance to exp(-sigma_t * march_optical_depth)" do
+    [-17, -16, -1, 0, 1, 15, 16, 17, 255].each do |v|
+      Prism::NoiseMath.wrap_int(v, 16).should eq(((v % 16) + 16) % 16)
+      Prism::NoiseMath.wrap_int(v, 12).should eq(((v % 12) + 12) % 12)
+      Prism::NoiseMath.wrap_int(v, 7).should eq(((v % 7) + 7) % 7)
+    end
+
+    grid = Slice(Float32).new(8 * 8 * 8, 0.5_f32)
+    tau = Prism::Volume::Baker.march_optical_depth(grid, 8, 8, 8, 0.25, 0.5, 0.75, 1.0, 0.0, 0.0, 8, 0.5)
+    t_dir = Prism::Volume::Baker.march_transmittance(grid, 8, 8, 8, 0.25, 0.5, 0.75, 1.0, 0.0, 0.0, 8, 0.5, 3.4)
+    t_dir.should be_close(::Math.exp(-3.4 * tau), 1e-12)
+  end
 end

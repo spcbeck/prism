@@ -197,11 +197,81 @@ module Prism
       end
 
       private def self.eval_custom_3d(channels : Hash(String, ChannelSpec), u : Float64, v : Float64, w : Float64) : {Float64, Float64, Float64, Float64}
-        r = channels["r"]?.try { |s| eval_channel(s, u, v, w) } || 0.0
-        g = channels["g"]?.try { |s| eval_channel(s, u, v, w) } || 0.0
-        b = channels["b"]?.try { |s| eval_channel(s, u, v, w) } || 0.0
-        a = channels["a"]?.try { |s| eval_channel(s, u, v, w) } || 1.0
-        {r, g, b, a}
+        c3_has = false
+        c3_key = {0, 0.0, 0.0, 0.0}
+        c3_val = {0.0, 0.0, 0.0}
+        fc3_has = false
+        fc3_key = {0, 0, 0.0, 0.0, 0.0}
+        fc3_val = {0.0, 0.0, 0.0, 0.0}
+
+        ch_out = StaticArray(Float64, 4).new(0.0)
+        ch_out[3] = 1.0
+
+        {"r", "g", "b", "a"}.each_with_index do |key, ch_idx|
+          spec = channels[key]?
+          next unless spec
+
+          ox, oy, oz = spec.offset
+          su = u + ox
+          sv = v + oy
+          sw = w + oz
+
+          raw = case spec.generator
+                when "curl3_x", "curl3_y", "curl3_z", "curl3_mag"
+                  period = Math.max(1, spec.period.round.to_i32)
+                  k = {period, ox, oy, oz}
+                  unless c3_has && c3_key == k
+                    c3_val = NoiseMath.periodic_curl3(su, sv, sw, period)
+                    c3_key = k
+                    c3_has = true
+                  end
+                  curl3_component(spec.generator, c3_val)
+                when "fbm_curl3_x", "fbm_curl3_y", "fbm_curl3_z", "fbm_curl3_mag"
+                  period = Math.max(1, spec.period.round.to_i32)
+                  k = {period, spec.octaves, ox, oy, oz}
+                  unless fc3_has && fc3_key == k
+                    fc3_val = NoiseMath.periodic_fbm_curl3(su, sv, sw, period, spec.octaves)
+                    fc3_key = k
+                    fc3_has = true
+                  end
+                  fbm_curl3_component(spec.generator, fc3_val)
+                else
+                  ch_out[ch_idx] = eval_channel(spec, u, v, w)
+                  next
+                end
+
+          ch_out[ch_idx] = apply_channel_post(raw, spec)
+        end
+
+        {ch_out[0], ch_out[1], ch_out[2], ch_out[3]}
+      end
+
+      private def self.apply_channel_post(raw : Float64, spec : ChannelSpec) : Float64
+        val = raw.clamp(0.0, 1.0)
+        val = val ** spec.power if spec.power != 1.0
+        val = 1.0 - val if spec.invert?
+        NoiseMath.clamp01(val * spec.scale + spec.bias)
+      end
+
+      private def self.curl3_component(generator : String, tuple : {Float64, Float64, Float64}) : Float64
+        cx, cy, cz = tuple
+        case generator
+        when "curl3_x" then (cx * 0.42).clamp(-1.0, 1.0) * 0.5 + 0.5
+        when "curl3_y" then (cy * 0.42).clamp(-1.0, 1.0) * 0.5 + 0.5
+        when "curl3_z" then (cz * 0.42).clamp(-1.0, 1.0) * 0.5 + 0.5
+        else
+          NoiseMath.clamp01(::Math.sqrt(cx * cx + cy * cy + cz * cz) * 0.42)
+        end
+      end
+
+      private def self.fbm_curl3_component(generator : String, tuple : {Float64, Float64, Float64, Float64}) : Float64
+        nx, ny, nz, mag = tuple
+        case generator
+        when "fbm_curl3_x" then nx * 0.5 + 0.5
+        when "fbm_curl3_y" then ny * 0.5 + 0.5
+        when "fbm_curl3_z" then nz * 0.5 + 0.5
+        else                    mag
+        end
       end
 
       private def self.eval_channel(spec : ChannelSpec, u : Float64, v : Float64, w : Float64) : Float64
@@ -239,31 +309,15 @@ module Prism
                 raise BakeError.new("Unsupported channel generator '#{spec.generator}'")
               end
 
-        val = raw.clamp(0.0, 1.0)
-        val = val ** spec.power if spec.power != 1.0
-        val = 1.0 - val if spec.invert?
-        NoiseMath.clamp01(val * spec.scale + spec.bias)
+        apply_channel_post(raw, spec)
       end
 
       private def self.eval_curl3_channel(generator : String, u : Float64, v : Float64, w : Float64, period : Int32) : Float64
-        cx, cy, cz = NoiseMath.periodic_curl3(u, v, w, period)
-        case generator
-        when "curl3_x" then (cx * 0.42).clamp(-1.0, 1.0) * 0.5 + 0.5
-        when "curl3_y" then (cy * 0.42).clamp(-1.0, 1.0) * 0.5 + 0.5
-        when "curl3_z" then (cz * 0.42).clamp(-1.0, 1.0) * 0.5 + 0.5
-        else
-          NoiseMath.clamp01(::Math.sqrt(cx * cx + cy * cy + cz * cz) * 0.42)
-        end
+        curl3_component(generator, NoiseMath.periodic_curl3(u, v, w, period))
       end
 
       private def self.eval_fbm_curl3_channel(generator : String, u : Float64, v : Float64, w : Float64, period : Int32, octaves : Int32) : Float64
-        nx, ny, nz, mag = NoiseMath.periodic_fbm_curl3(u, v, w, period, octaves)
-        case generator
-        when "fbm_curl3_x" then nx * 0.5 + 0.5
-        when "fbm_curl3_y" then ny * 0.5 + 0.5
-        when "fbm_curl3_z" then nz * 0.5 + 0.5
-        else                    mag
-        end
+        fbm_curl3_component(generator, NoiseMath.periodic_fbm_curl3(u, v, w, period, octaves))
       end
 
       private def self.write_image(path : String, image : Luster::Image, format : Luster::Format, bit_depth : Int32) : Nil

@@ -201,6 +201,29 @@ module Prism
         NoiseMath.mix(nxy0, nxy1, tz)
       end
 
+      def self.march_optical_depth(
+        grid : Slice(Float32),
+        sw : Int32,
+        sh : Int32,
+        sd : Int32,
+        u : Float64,
+        v : Float64,
+        w : Float64,
+        dx : Float64,
+        dy : Float64,
+        dz : Float64,
+        steps : Int32,
+        distance : Float64,
+      ) : Float64
+        ds = distance / steps.to_f64
+        tau = 0.0
+        steps.times do |s|
+          t = (s.to_f64 + 0.5) * ds
+          tau += sample_density_periodic(grid, sw, sh, sd, u + dx * t, v + dy * t, w + dz * t) * ds
+        end
+        tau
+      end
+
       def self.march_transmittance(
         grid : Slice(Float32),
         sw : Int32,
@@ -216,13 +239,7 @@ module Prism
         distance : Float64,
         sigma_t : Float64,
       ) : Float64
-        ds = distance / steps.to_f64
-        tau = 0.0
-        steps.times do |s|
-          t = (s.to_f64 + 0.5) * ds
-          tau += sample_density_periodic(grid, sw, sh, sd, u + dx * t, v + dy * t, w + dz * t) * ds
-        end
-        ::Math.exp(-sigma_t * tau)
+        ::Math.exp(-sigma_t * march_optical_depth(grid, sw, sh, sd, u, v, w, dx, dy, dz, steps, distance))
       end
 
       private def self.build_density_grid(
@@ -369,13 +386,20 @@ module Prism
             ow.times do |out_x|
               u = (out_x.to_f64 + 0.5) * inv_ow
 
-              txp = march_transmittance(grid, sw, sh, sd, u, v, w, 1.0, 0.0, 0.0, recipe.march_steps, recipe.march_distance, recipe.sigma_t)
-              typ = march_transmittance(grid, sw, sh, sd, u, v, w, 0.0, 1.0, 0.0, recipe.march_steps, recipe.march_distance, recipe.sigma_t)
-              tzp = march_transmittance(grid, sw, sh, sd, u, v, w, 0.0, 0.0, 1.0, recipe.march_steps, recipe.march_distance, recipe.sigma_t)
+              tau_xp = march_optical_depth(grid, sw, sh, sd, u, v, w, 1.0, 0.0, 0.0, recipe.march_steps, recipe.march_distance)
+              tau_yp = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, 1.0, 0.0, recipe.march_steps, recipe.march_distance)
+              tau_zp = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, 0.0, 1.0, recipe.march_steps, recipe.march_distance)
 
-              txn = march_transmittance(grid, sw, sh, sd, u, v, w, -1.0, 0.0, 0.0, recipe.march_steps, recipe.march_distance, recipe.sigma_t)
-              tyn = march_transmittance(grid, sw, sh, sd, u, v, w, 0.0, -1.0, 0.0, recipe.march_steps, recipe.march_distance, recipe.sigma_t)
-              tzn = march_transmittance(grid, sw, sh, sd, u, v, w, 0.0, 0.0, -1.0, recipe.march_steps, recipe.march_distance, recipe.sigma_t)
+              tau_xn = march_optical_depth(grid, sw, sh, sd, u, v, w, -1.0, 0.0, 0.0, recipe.march_steps, recipe.march_distance)
+              tau_yn = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, -1.0, 0.0, recipe.march_steps, recipe.march_distance)
+              tau_zn = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, 0.0, -1.0, recipe.march_steps, recipe.march_distance)
+
+              txp = ::Math.exp(-recipe.sigma_t * tau_xp)
+              typ = ::Math.exp(-recipe.sigma_t * tau_yp)
+              tzp = ::Math.exp(-recipe.sigma_t * tau_zp)
+              txn = ::Math.exp(-recipe.sigma_t * tau_xn)
+              tyn = ::Math.exp(-recipe.sigma_t * tau_yn)
+              tzn = ::Math.exp(-recipe.sigma_t * tau_zn)
 
               ao_sum = 0.0
               ao_dirs.each do |dx, dy, dz|
@@ -383,12 +407,12 @@ module Prism
               end
               ao = NoiseMath.clamp01(ao_sum * inv_ao_n)
 
-              ms_sum = march_transmittance(grid, sw, sh, sd, u, v, w, 1.0, 0.0, 0.0, recipe.march_steps, recipe.march_distance, ms_sigma) +
-                       march_transmittance(grid, sw, sh, sd, u, v, w, 0.0, 1.0, 0.0, recipe.march_steps, recipe.march_distance, ms_sigma) +
-                       march_transmittance(grid, sw, sh, sd, u, v, w, 0.0, 0.0, 1.0, recipe.march_steps, recipe.march_distance, ms_sigma) +
-                       march_transmittance(grid, sw, sh, sd, u, v, w, -1.0, 0.0, 0.0, recipe.march_steps, recipe.march_distance, ms_sigma) +
-                       march_transmittance(grid, sw, sh, sd, u, v, w, 0.0, -1.0, 0.0, recipe.march_steps, recipe.march_distance, ms_sigma) +
-                       march_transmittance(grid, sw, sh, sd, u, v, w, 0.0, 0.0, -1.0, recipe.march_steps, recipe.march_distance, ms_sigma)
+              ms_sum = ::Math.exp(-ms_sigma * tau_xp) +
+                       ::Math.exp(-ms_sigma * tau_yp) +
+                       ::Math.exp(-ms_sigma * tau_zp) +
+                       ::Math.exp(-ms_sigma * tau_xn) +
+                       ::Math.exp(-ms_sigma * tau_yn) +
+                       ::Math.exp(-ms_sigma * tau_zn)
               multiscatter = NoiseMath.clamp01(ms_sum / 6.0)
 
               idx = (sheet_row + base_x + out_x) * 4
