@@ -74,7 +74,7 @@ module Prism
               res_root: res_root
             )
           else
-            is_normal = recipe.preset.try { |p| p == "molten_crust" || p == "micro_detail" || p == "planet_detail" } == true
+            is_normal = recipe.normal_map?
             import_path = GodotImport.write_2d_texture_import(
               out_path,
               vram_compress: recipe.vram_compress?,

@@ -164,4 +164,23 @@ describe Prism::Bake::Baker do
       custom_res.sheet_dimensions.should eq([32, 16])
     end
   end
+
+  it "emits compress/normal_map=0 for packed RGBA presets and compress/normal_map=1 only when normal_map is enabled" do
+    with_temp_dir do |dir|
+      molten = Prism.bake_preset("molten_crust", output_dir: dir, dimensions: [16, 16], emit_godot_import: true)
+      File.read(molten.import_path.not_nil!).should contain("compress/normal_map=0")
+
+      yaml_path = File.join(dir, "explicit_normal.prism.yml")
+      File.write(yaml_path, <<-YAML)
+        name: explicit_normal
+        preset: vfx_noise
+        dimensions: [16, 16]
+        emit_godot_import: true
+        normal_map: true
+        YAML
+      rec = Prism::Bake::Recipe.load_file(yaml_path).first
+      nrm = Prism.bake(rec, output_dir: dir)
+      File.read(nrm.import_path.not_nil!).should contain("compress/normal_map=1")
+    end
+  end
 end

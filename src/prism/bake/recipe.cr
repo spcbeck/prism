@@ -114,6 +114,7 @@ module Prism
       getter? emit_godot_import : Bool
       getter? vram_compress : Bool
       getter? mipmaps : Bool
+      getter? normal_map : Bool
       getter channels : Hash(String, ChannelSpec)?
       getter output : String?
 
@@ -129,6 +130,7 @@ module Prism
         mipmaps : Bool? = nil,
         @channels : Hash(String, ChannelSpec)? = nil,
         @output : String? = nil,
+        @normal_map : Bool = false,
       )
         unless @dimensions.size == 2 || @dimensions.size == 3
           raise ValidationError.new("Recipe '#{@name}' dimensions must have 2 or 3 entries (got #{@dimensions.inspect})")
@@ -282,6 +284,7 @@ module Prism
 
         emit_import = bool_opt(h["emit_godot_import"]? || defaults.try(&.["emit_godot_import"]?), false)
         vram_compress = bool_opt(h["vram_compress"]? || defaults.try(&.["vram_compress"]?), true)
+        normal_map = bool_opt(h["normal_map"]? || defaults.try(&.["normal_map"]?), false)
         mipmaps : Bool? = nil
         if mnode = (h["mipmaps"]? || defaults.try(&.["mipmaps"]?))
           mipmaps = mnode.as_bool?
@@ -314,7 +317,8 @@ module Prism
           vram_compress: vram_compress,
           mipmaps: mipmaps,
           channels: channels,
-          output: output
+          output: output,
+          normal_map: normal_map
         )
       end
 

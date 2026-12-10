@@ -162,8 +162,13 @@ module Prism
               t_atmo = ray_sphere_exit(r, ray_dir.z, ra)
               next if t_atmo <= 0.0
 
-              t_ground = ray_sphere_enter(r, ray_dir.z, rp)
-              hit_ground = t_ground > 0.0
+              if r <= rp + 1e-6 && ray_dir.z < 0.0
+                t_ground = 0.0
+                hit_ground = true
+              else
+                t_ground = ray_sphere_enter(r, ray_dir.z, rp)
+                hit_ground = t_ground >= 0.0
+              end
               t_max = hit_ground ? Math.min(t_atmo, t_ground) : t_atmo
               dt = t_max / MULTISCATTER_STEPS.to_f64
 
@@ -171,28 +176,30 @@ module Prism
               dir_l = Vec3.new(0.0, 0.0, 0.0)
               dir_f = Vec3.new(0.0, 0.0, 0.0)
 
-              MULTISCATTER_STEPS.times do |step|
-                t = (step.to_f64 + 0.5) * dt
-                p = pos + ray_dir * t
-                r_p = p.length
-                alt = Math.max(r_p - rp, 0.0)
+              if t_max > 0.0
+                MULTISCATTER_STEPS.times do |step|
+                  t = (step.to_f64 + 0.5) * dt
+                  p = pos + ray_dir * t
+                  r_p = p.length
+                  alt = Math.max(r_p - rp, 0.0)
 
-                sigma_s, sigma_t = sample_medium(recipe, alt)
-                step_tr = (sigma_t * (-dt)).exp
+                  sigma_s, sigma_t = sample_medium(recipe, alt)
+                  step_tr = (sigma_t * (-dt)).exp
 
-                p_up = p.normalize
-                mu_sun = p_up.dot(sun_dir)
-                sun_shadow = ray_intersects_sphere?(r_p, mu_sun, rp) ? 0.0 : 1.0
-                t_sun = sun_shadow > 0.0 ? sample_transmittance(recipe, transmittance_img, r_p, mu_sun) : Vec3.new(0.0, 0.0, 0.0)
+                  p_up = p.normalize
+                  mu_sun = p_up.dot(sun_dir)
+                  sun_shadow = ray_intersects_sphere?(r_p, mu_sun, rp) ? 0.0 : 1.0
+                  t_sun = sun_shadow > 0.0 ? sample_transmittance(recipe, transmittance_img, r_p, mu_sun) : Vec3.new(0.0, 0.0, 0.0)
 
-                in_scatter = t_sun * sigma_s * (1.0 / FOUR_PI)
-                # Energy-conserving analytical step integral (Hillaire 2020)
-                s_int = safe_step_integral(in_scatter, step_tr, sigma_t, dt)
-                f_int = safe_step_integral(sigma_s, step_tr, sigma_t, dt)
+                  in_scatter = t_sun * sigma_s * (1.0 / FOUR_PI)
+                  # Energy-conserving analytical step integral (Hillaire 2020)
+                  s_int = safe_step_integral(in_scatter, step_tr, sigma_t, dt)
+                  f_int = safe_step_integral(sigma_s, step_tr, sigma_t, dt)
 
-                dir_l = dir_l + throughput * s_int
-                dir_f = dir_f + throughput * f_int
-                throughput = throughput * step_tr
+                  dir_l = dir_l + throughput * s_int
+                  dir_f = dir_f + throughput * f_int
+                  throughput = throughput * step_tr
+                end
               end
 
               if hit_ground

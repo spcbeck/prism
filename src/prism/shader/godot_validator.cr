@@ -1,4 +1,5 @@
 require "luster"
+require "random/secure"
 require "../errors"
 
 module Prism
@@ -39,6 +40,8 @@ module Prism
         godot_bin : String? = nil,
       ) : Array(Luster::AuditIssue)
         return [] of Luster::AuditIssue if paths.empty?
+        gdshader_paths = paths.reject(&.downcase.ends_with?(".glsl"))
+        return [] of Luster::AuditIssue if gdshader_paths.empty?
 
         bin = resolve_godot_bin(godot_bin)
         unless bin
@@ -64,13 +67,13 @@ module Prism
           ]
         end
 
-        stamp = "#{Process.pid}_#{Time.utc.to_unix_ms}"
+        stamp = "#{Process.pid}_#{Time.utc.to_unix_ms}_#{Random::Secure.hex(6)}"
         manifest_path = File.join(Dir.tempdir, "prism_shader_manifest_#{stamp}.txt")
         script_path = File.join(Dir.tempdir, "prism_shader_validate_#{stamp}.gd")
 
         begin
           manifest_body = String.build do |io|
-            paths.each do |raw_path|
+            gdshader_paths.each do |raw_path|
               abs_path = File.expand_path(raw_path)
               res_path = abs_path.starts_with?(abs_root + "/") ? "res://#{abs_path[(abs_root.size + 1)..]}" : ""
               io << abs_path << '\t' << res_path << '\n'
@@ -81,14 +84,14 @@ module Prism
 
           out_io = IO::Memory.new
           err_io = IO::Memory.new
-          Process.run(
+          status = Process.run(
             bin,
             ["--headless", "--path", abs_root, "-s", script_path],
             output: out_io,
             error: err_io
           )
 
-          parse_output_issues(err_io.to_s + "\n" + out_io.to_s)
+          parse_output_issues(err_io.to_s + "\n" + out_io.to_s, status, gdshader_paths)
         ensure
           File.delete?(manifest_path)
           File.delete?(script_path)
@@ -135,14 +138,21 @@ module Prism
           GDSCRIPT
       end
 
-      private def self.parse_output_issues(output : String) : Array(Luster::AuditIssue)
+      private def self.parse_output_issues(
+        output : String,
+        status : Process::Status? = nil,
+        validated_paths : Array(String) = [] of String,
+      ) : Array(Luster::AuditIssue)
         issues = [] of Luster::AuditIssue
         current_path : String? = nil
         errors = [] of String
+        manifest_err = false
 
         output.each_line do |line|
           stripped = line.strip
-          if stripped.starts_with?("__PRISM_SH_BEGIN__:")
+          if stripped == "__PRISM_SH_MANIFEST_ERR__"
+            manifest_err = true
+          elsif stripped.starts_with?("__PRISM_SH_BEGIN__:")
             current_path = stripped.lchop("__PRISM_SH_BEGIN__:")
             errors.clear
           elsif stripped.starts_with?("__PRISM_SH_END__:")
@@ -162,12 +172,32 @@ module Prism
             if stripped.starts_with?("__PRISM_SH_LOAD_FAIL__:")
               errors << "Godot failed to load shader resource"
             elsif stripped.starts_with?("SHADER ERROR:") ||
-                  stripped.starts_with?("ERROR: Shader compilation failed") ||
+                  stripped.starts_with?("ERROR:") ||
                   stripped.includes?("Parse Error:") ||
                   stripped.includes?("Failed loading resource:")
               errors << stripped
+            elsif stripped.starts_with?("at:") && !errors.empty?
+              errors[-1] = "#{errors[-1]} (#{stripped})"
             end
           end
+        end
+
+        if manifest_err
+          fallback_path = validated_paths.first?.try { |p| File.expand_path(p) } || "."
+          issues << Luster::AuditIssue.new(
+            path: fallback_path,
+            rule: "shader.godot_validator_error",
+            severity: Luster::Severity::Error,
+            message: "Godot validator failed to open shader manifest"
+          )
+        elsif status && !status.success? && issues.empty?
+          fallback_path = validated_paths.first?.try { |p| File.expand_path(p) } || "."
+          issues << Luster::AuditIssue.new(
+            path: fallback_path,
+            rule: "shader.godot_validator_error",
+            severity: Luster::Severity::Error,
+            message: "Godot shader validator exited with status #{status.exit_code}"
+          )
         end
 
         issues

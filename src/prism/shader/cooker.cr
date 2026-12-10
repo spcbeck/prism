@@ -171,15 +171,17 @@ module Prism
 
       private def self.fold_flag?(src : String, flag : String) : Bool
         esc = Regex.escape(flag)
-        src.matches?(/\b#{esc}\b/)
+        Parser.strip_comments(src).matches?(/\b#{esc}\b/)
       end
 
       private def self.specialize_uniform(src : String, flag : String, value : Bool) : String
         esc = Regex.escape(flag)
-        text = src.gsub(/^[ \t]*uniform\s+bool\s+#{esc}\s*(?:=\s*(?:true|false)\s*)?;\s*\r?\n?/m, "")
-        text = fold_if_blocks(text, flag, value)
+        decl_re = /^[ \t]*uniform\s+bool\s+#{esc}\s*(?:=\s*(?:true|false)\s*)?;\s*\r?\n?/m
+        text = fold_if_blocks(src, flag, value)
         text = fold_ternaries(text, flag, value)
-        text
+        remaining = Parser.strip_comments(text).gsub(decl_re, "")
+        return text if remaining.matches?(/\b#{esc}\b/)
+        text.gsub(decl_re, "")
       end
 
       private def self.fold_if_blocks(src : String, flag : String, value : Bool) : String
@@ -201,11 +203,42 @@ module Prism
           cond = negated ? !value : value
           then_raw = text[(open_brace + 1)...close_brace]
           indent = line_indent_at(text, if_start)
+          prev_else = clean[0...if_start].match(/\belse[ \t\r\n]+\z/)
 
-          # Check for `else`
+          # Check for trailing `else if` / `else`
           after_if = close_brace + 1
           rest_clean = clean[after_if..]
-          if m_else_if = rest_clean.match(/\A\s*else\s+(?=if\s*\()/)
+          if prev_else
+            prev_else_start = prev_else.begin
+            if m_else_if = rest_clean.match(/\A\s*else\s+(?=if\s*\()/)
+              if cond
+                chain_end = skip_else_chain(clean, after_if + m_else_if.end)
+                replacement = format_kept_block(then_raw, indent, force_braces: true)
+                text = text[0...prev_else_start] + "else " + replacement + text[chain_end..]
+              else
+                if_pos = after_if + m_else_if.end
+                text = text[0...if_start] + text[if_pos..].lstrip(" \t")
+              end
+            elsif m_else = rest_clean.match(/\A\s*else\s*\{/)
+              else_open = after_if + m_else.end - 1
+              else_close = Parser.find_matching_delimiter(clean, else_open, '{', '}')
+              break unless else_close
+
+              else_raw = text[(else_open + 1)...else_close]
+              kept = cond ? then_raw : else_raw
+              replacement = format_kept_block(kept, indent, force_braces: true)
+              text = text[0...prev_else_start] + "else " + replacement + text[(else_close + 1)..]
+            else
+              if cond
+                replacement = format_kept_block(then_raw, indent, force_braces: true)
+                text = text[0...prev_else_start] + "else " + replacement + text[(close_brace + 1)..]
+              else
+                cut_start = trim_horizontal_ws_before(text, prev_else_start)
+                cut_end = (cut_start == 0 || text[cut_start - 1] == '\n') ? consume_trailing_newline(text, close_brace + 1) : (close_brace + 1)
+                text = text[0...cut_start] + text[cut_end..]
+              end
+            end
+          elsif m_else_if = rest_clean.match(/\A\s*else\s+(?=if\s*\()/)
             if cond
               # Skip remaining else-if / else chain
               chain_end = skip_else_chain(clean, after_if + m_else_if.end)
@@ -247,12 +280,18 @@ module Prism
           break unless paren_open
           paren_close = Parser.find_matching_delimiter(clean, paren_open, '(', ')')
           break unless paren_close
-          brace_open = clean.index('{', paren_close + 1)
-          break unless brace_open
-          brace_close = Parser.find_matching_delimiter(clean, brace_open, '{', '}')
-          break unless brace_close
 
-          pos = brace_close + 1
+          after_cond = paren_close + 1
+          rest_cond = clean[after_cond..]
+          if m_brace = rest_cond.match(/\A\s*\{/)
+            brace_open = after_cond + m_brace.end - 1
+            brace_close = Parser.find_matching_delimiter(clean, brace_open, '{', '}')
+            break unless brace_close
+            pos = brace_close + 1
+          else
+            pos = scan_statement_end(clean, after_cond)
+          end
+
           rest = clean[pos..]
           if m_ei = rest.match(/\A\s*else\s+(?=if\s*\()/)
             pos += m_ei.end
@@ -261,11 +300,48 @@ module Prism
             e_close = Parser.find_matching_delimiter(clean, e_open, '{', '}')
             pos = e_close ? e_close + 1 : pos
             break
+          elsif m_be = rest.match(/\A\s*else\b/)
+            pos = scan_statement_end(clean, pos + m_be.end)
+            break
           else
             break
           end
         end
         pos
+      end
+
+      private def self.scan_statement_end(clean : String, start_idx : Int32) : Int32
+        paren = 0
+        bracket = 0
+        brace = 0
+        i = start_idx
+        n = clean.size
+        while i < n
+          case clean[i]
+          when '(' then paren += 1
+          when ')' then paren -= 1 if paren > 0
+          when '[' then bracket += 1
+          when ']' then bracket -= 1 if bracket > 0
+          when '{' then brace += 1
+          when '}'
+            if brace > 0
+              brace -= 1
+              return i + 1 if brace == 0 && paren == 0 && bracket == 0
+            end
+          when ';'
+            return i + 1 if paren == 0 && bracket == 0 && brace == 0
+          end
+          i += 1
+        end
+        n
+      end
+
+      private def self.trim_horizontal_ws_before(text : String, idx : Int32) : Int32
+        i = idx
+        while i > 0 && (text[i - 1] == ' ' || text[i - 1] == '\t')
+          i -= 1
+        end
+        i
       end
 
       private def self.fold_ternaries(src : String, flag : String, value : Bool) : String
@@ -377,13 +453,24 @@ module Prism
         loop do
           clean = Parser.strip_comments(text)
           fns = Parser.extract_functions(clean)
-          dead = [] of FunctionDef
+          calls_chars = clean.chars
+          fns.each do |func|
+            header_end = clean.index('{', func.start_idx) || func.end_idx
+            (func.start_idx...header_end).each { |idx| calls_chars[idx] = ' ' }
+          end
+          calls_text = calls_chars.join
+          fn_names_esc = fns.map(&.name).uniq!
+          fn_names_esc.each do |fname|
+            esc = Regex.escape(fname)
+            calls_text = calls_text.gsub(/^[ \t]*(?:[A-Za-z_]\w*\s+)+#{esc}\s*\([^;{]*\)\s*;/m) { |m_str| m_str.chars.map { |ch| ch == '\n' ? '\n' : ' ' }.join }
+          end
 
+          dead = [] of FunctionDef
           fns.each do |func|
             next if Parser::ENTRYPOINTS.includes?(func.name)
             call_re = /\b#{Regex.escape(func.name)}\s*\(/
-            before = clean[0...func.start_idx]
-            after = clean[func.end_idx..]
+            before = calls_text[0...func.start_idx]
+            after = calls_text[func.end_idx..]
             if !before.matches?(call_re) && !after.matches?(call_re)
               dead << func
             end
@@ -408,12 +495,12 @@ module Prism
         lines.join('\n')
       end
 
-      private def self.format_kept_block(raw_body : String, target_indent : String) : String
+      private def self.format_kept_block(raw_body : String, target_indent : String, force_braces : Bool = false) : String
         trimmed = raw_body.strip("\r\n")
-        return "" if trimmed.strip.empty?
+        return (force_braces ? "{}" : "") if trimmed.strip.empty?
 
         lines = trimmed.split('\n')
-        has_local_decl = lines.any?(&.matches?(LOCAL_DECL_RE))
+        has_local_decl = force_braces || lines.any?(&.matches?(LOCAL_DECL_RE))
         dedented = dedent_lines(lines, target_indent)
 
         if has_local_decl

@@ -95,4 +95,50 @@ describe Prism::Shader::Cooker do
     cooked.scan(/float u_cyl/).size.should eq(2)
     cooked.scan(/^\s*\{\s*$/m).size.should eq(2)
   end
+
+  it "preserves UTF-8 character alignment, handles else-if chains, keeps compound uniforms, and strips overloaded dead helpers" do
+    src = <<-GD
+      shader_type spatial;
+      // Multi-byte UTF-8 comment: nebula — 128³ × curl
+      uniform bool use_baked = false;
+      uniform bool other_flag = true;
+
+      float dead_ov(vec2 p) { return p.x; }
+      float dead_ov(vec3 p) { return p.z; }
+      float used_proto(float x);
+
+      void fragment() {
+      \tfloat v = 0.0;
+      \tif (other_flag) {
+      \t\tv += 1.0;
+      \t} else if (use_baked) {
+      \t\tv += 2.0;
+      \t}
+      \tif (use_baked && other_flag) {
+      \t\tv += 4.0;
+      \t}
+      \tALBEDO = vec3(used_proto(v));
+      }
+
+      float used_proto(float x) {
+      \treturn x * 0.5;
+      }
+      GD
+
+    opts = Prism::Shader::CookOptions.new(
+      specialize_uniforms: {"use_baked" => false},
+      strip_dead_helpers: true
+    )
+    cooked, _folded, stripped = Prism::Shader::Cooker.cook_source(src, "utf8.gdshader", opts)
+    # UTF-8 comment intact; compound condition preserved uniform bool use_baked declaration
+    cooked.should contain("128³ × curl")
+    cooked.should contain("uniform bool use_baked = false;")
+    # Else-if removed without deleting preceding `}` of `if (other_flag)`
+    cooked.should contain("if (other_flag) {\n\t\tv += 1.0;\n\t}")
+    cooked.should_not contain("v += 2.0;")
+    # Overloaded dead helpers stripped while used helper kept
+    cooked.should_not contain("dead_ov")
+    cooked.should contain("float used_proto(float x) {")
+    stripped.should contain("dead_ov")
+  end
 end

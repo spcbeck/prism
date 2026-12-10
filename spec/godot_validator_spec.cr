@@ -41,6 +41,12 @@ describe Prism::Shader::GodotValidator do
       bad_issues.size.should eq(1)
       bad_issues[0].path.should eq(File.expand_path(bad_shader))
       bad_issues[0].rule.should eq("shader.godot_compile_error")
+      bad_issues[0].message.should contain(":3")
+
+      # Compute .glsl shaders are skipped cleanly in headless mode instead of failing Shader ResourceLoader
+      comp_shader = File.join(dir, "sim.glsl")
+      File.write(comp_shader, "#[compute]\n#version 450\nlayout(local_size_x = 1) in;\nvoid main() {}\n")
+      Prism.validate_shaders_godot([ok_shader, comp_shader], project_root: dir, godot_bin: bin).should be_empty
     end
   end
 end

@@ -31,54 +31,54 @@ module Prism
       ENTRYPOINTS = Set{"vertex", "fragment", "light", "sky", "start", "process", "main"}
       KEYWORDS    = Set{"if", "else", "for", "while", "switch", "case", "return", "struct", "uniform", "varying", "const"}
 
-      # Replaces `//` and `/* ... */` comments with spaces while preserving line breaks and string literals.
+      # Replaces `//` and `/* ... */` comments with spaces while preserving line breaks, string literals, and `Char` indices.
       def self.strip_comments(src : String) : String
-        bytes = src.to_slice
-        len = bytes.size
-        out = IO::Memory.new(len)
+        chars = src.chars
+        len = chars.size
+        out = IO::Memory.new(src.bytesize)
         i = 0
 
         while i < len
-          ch = bytes[i]
-          if ch == '"'.ord
-            out.write_byte(ch)
+          ch = chars[i]
+          if ch == '"'
+            out << ch
             i += 1
             while i < len
-              c2 = bytes[i]
-              out.write_byte(c2)
+              c2 = chars[i]
+              out << c2
               i += 1
-              if c2 == '\\'.ord && i < len
-                out.write_byte(bytes[i])
+              if c2 == '\\' && i < len
+                out << chars[i]
                 i += 1
-              elsif c2 == '"'.ord
+              elsif c2 == '"'
                 break
               end
             end
-          elsif ch == '/'.ord && i + 1 < len && bytes[i + 1] == '/'.ord
+          elsif ch == '/' && i + 1 < len && chars[i + 1] == '/'
             out << "  "
             i += 2
-            while i < len && bytes[i] != '\n'.ord
-              out.write_byte(' '.ord.to_u8)
+            while i < len && chars[i] != '\n'
+              out << ' '
               i += 1
             end
-          elsif ch == '/'.ord && i + 1 < len && bytes[i + 1] == '*'.ord
+          elsif ch == '/' && i + 1 < len && chars[i + 1] == '*'
             out << "  "
             i += 2
             while i < len
-              if bytes[i] == '*'.ord && i + 1 < len && bytes[i + 1] == '/'.ord
+              if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/'
                 out << "  "
                 i += 2
                 break
-              elsif bytes[i] == '\n'.ord
-                out.write_byte('\n'.ord.to_u8)
+              elsif chars[i] == '\n'
+                out << '\n'
                 i += 1
               else
-                out.write_byte(' '.ord.to_u8)
+                out << ' '
                 i += 1
               end
             end
           else
-            out.write_byte(ch)
+            out << ch
             i += 1
           end
         end

@@ -72,4 +72,23 @@ describe Prism::Atmo::Integrator do
       info.gpu_format.should eq("R16G16B16A16_SFLOAT")
     end
   end
+
+  it "intersects the ground on row 0 downward rays in bake_multiscatter with high ground albedo" do
+    with_temp_dir do |dir|
+      bright_ground = Prism::Atmo::Recipe.new(
+        name: "albedo_test",
+        transmittance_size: {32, 16},
+        multiscatter_size: {16, 16},
+        format: Luster::Format::HDR,
+        ground_albedo: Prism::Atmo::Vec3.new(0.9, 0.9, 0.9),
+        emit_gdshaderinc: false,
+        emit_godot_import: false
+      )
+      res = Prism.atmo(bright_ground, output_dir: dir, jobs: 2)
+      ms = Luster.read(res.multiscatter_path, color_space: Luster::ColorSpace::HDR)
+      # Row 0 corresponds to r == rp (surface); at x = 15 (mu_s = +1 overhead sun), ground bounce makes red sizable
+      row0_overhead = ms.pixel(15, 0)
+      row0_overhead[0].should be > 0.15_f32
+    end
+  end
 end

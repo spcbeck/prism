@@ -4,6 +4,16 @@ All notable changes to `prism` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
+### Added
+* **Explicit normal-map recipe flag (`Prism::Bake::Recipe#normal_map?`):** Added optional `normal_map: Bool` configuration in `bake` recipes so Godot `.import` emission sets `compress/normal_map=1` explicitly instead of hardcoding preset names (`compress/normal_map=0` on packed RGBA presets like `molten_crust`, `micro_detail`, and `planet_detail`).
+
+### Fixed
+* **Parallel pool & shader cooking (`Prism::Parallel`, `Prism::Shader::Parser`, `Prism::Shader::Cooker`):** Shared a mutex-guarded `ExecutionContext::Parallel` pool, preserved character-offset parity across multi-byte UTF-8 comments in `strip_comments`, fixed comment-flag matching, `else if` and braceless branch folding, deferred `uniform bool` pruning until after conditional folding, and masked overload headers in `strip_dead_helpers`.
+* **Atmosphere & headless Godot validation (`Prism::Atmo::Integrator`, `Prism::Shader::GodotValidator`):** Handled downward surface-start rays (`r <= rp` and `ray_dir.z < 0`) cleanly in `bake_multiscatter`, added random temp-dir stamp suffixes, skipped `.glsl` compute shaders under `Shader` resource validation, and captured process status + line context on failures.
+* **Dependencies:** Bumped `luster` requirement to `~> 0.7.1`.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
