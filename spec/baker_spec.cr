@@ -83,4 +83,85 @@ describe Prism::Bake::Baker do
       k_info.width.should eq(16)
     end
   end
+
+  it "evaluates analytic periodic_perlin3_grad and divergence-free periodic curl3 fields" do
+    h = 1e-5
+    [{0.13, 0.41, 0.77}, {0.62, 0.18, 0.34}, {0.89, 0.73, 0.05}].each do |coord|
+      u, v, w = coord
+      val, du, dv, dw = Prism::NoiseMath.periodic_perlin3_grad(u, v, w, 4)
+      (val * 0.5 + 0.5).clamp(0.0, 1.0).should be_close(Prism::NoiseMath.periodic_perlin3(u, v, w, 4), 1e-9)
+
+      num_du = (Prism::NoiseMath.periodic_perlin3_grad(u + h, v, w, 4)[0] - Prism::NoiseMath.periodic_perlin3_grad(u - h, v, w, 4)[0]) / (2.0 * h)
+      num_dv = (Prism::NoiseMath.periodic_perlin3_grad(u, v + h, w, 4)[0] - Prism::NoiseMath.periodic_perlin3_grad(u, v - h, w, 4)[0]) / (2.0 * h)
+      num_dw = (Prism::NoiseMath.periodic_perlin3_grad(u, v, w + h, 4)[0] - Prism::NoiseMath.periodic_perlin3_grad(u, v, w - h, 4)[0]) / (2.0 * h)
+
+      du.should be_close(num_du, 1e-4)
+      dv.should be_close(num_dv, 1e-4)
+      dw.should be_close(num_dw, 1e-4)
+
+      c0 = Prism::NoiseMath.periodic_curl3(u, v, w, 4)
+      c1 = Prism::NoiseMath.periodic_curl3(u + 1.0, v + 1.0, w + 1.0, 4)
+      c0[0].should be_close(c1[0], 1e-9)
+      c0[1].should be_close(c1[1], 1e-9)
+      c0[2].should be_close(c1[2], 1e-9)
+
+      hd = 1e-4
+      dcx_du = (Prism::NoiseMath.periodic_curl3(u + hd, v, w, 4)[0] - Prism::NoiseMath.periodic_curl3(u - hd, v, w, 4)[0]) / (2.0 * hd)
+      dcy_dv = (Prism::NoiseMath.periodic_curl3(u, v + hd, w, 4)[1] - Prism::NoiseMath.periodic_curl3(u, v - hd, w, 4)[1]) / (2.0 * hd)
+      dcz_dw = (Prism::NoiseMath.periodic_curl3(u, v, w + hd, 4)[2] - Prism::NoiseMath.periodic_curl3(u, v, w - hd, 4)[2]) / (2.0 * hd)
+      (dcx_du + dcy_dv + dcz_dw).abs.should be < 1e-3
+
+      f0 = Prism::NoiseMath.periodic_fbm_curl3(u, v, w, 4, 2)
+      f1 = Prism::NoiseMath.periodic_fbm_curl3(u + 1.0, v + 1.0, w + 1.0, 4, 2)
+      4.times { |idx| f0[idx].should be_close(f1[idx], 1e-9) }
+    end
+  end
+
+  it "bakes 3D nebula_curl preset and custom fbm_curl3 YAML recipes into 3d_texture slice sheets" do
+    Prism::Bake::Presets.default_dimensions("nebula_curl").should eq([128, 128, 128])
+
+    with_temp_dir do |dir|
+      res = Prism.bake_preset(
+        "nebula_curl",
+        output_dir: dir,
+        dimensions: [16, 16, 16],
+        emit_godot_import: true,
+        res_root: dir,
+        jobs: 2
+      )
+      res.dimensions.should eq([16, 16, 16])
+      res.slice_layout.should eq([4, 4])
+      res.sheet_dimensions.should eq([64, 64])
+
+      imp = File.read(res.import_path.not_nil!)
+      imp.should contain("importer=\"3d_texture\"")
+      imp.should contain("slices/horizontal=4")
+      imp.should contain("slices/vertical=4")
+
+      img = Luster.read(res.output_path, color_space: Luster::ColorSpace::Linear)
+      p0 = img.pixel(0, 0)
+      p1 = img.pixel(9, 7)
+      diff = (p0[0] - p1[0]).abs + (p0[1] - p1[1]).abs + (p0[2] - p1[2]).abs + (p0[3] - p1[3]).abs
+      diff.should be > 0.05_f32
+
+      recipe_path = File.join(dir, "curl_custom.prism.yml")
+      File.write(recipe_path, <<-YAML)
+        name: curl_custom
+        dimensions: [8, 8, 8]
+        format: png
+        mipmaps: false
+        emit_godot_import: false
+        channels:
+          r: { generator: fbm_curl3_x, period: 4, octaves: 2 }
+          g: { generator: fbm_curl3_y, period: 4, octaves: 2 }
+          b: { generator: fbm_curl3_z, period: 4, octaves: 2 }
+          a: { generator: fbm_curl3_mag, period: 4, octaves: 2 }
+        YAML
+
+      recipes = Prism::Bake::Recipe.load_file(recipe_path)
+      custom_res = Prism.bake(recipes[0], output_dir: dir, jobs: 2)
+      File.file?(custom_res.output_path).should be_true
+      custom_res.sheet_dimensions.should eq([32, 16])
+    end
+  end
 end

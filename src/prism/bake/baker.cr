@@ -229,6 +229,10 @@ module Prism
                 NoiseMath.periodic_perlin3(su, sv, sw, Math.max(1, spec.period.round.to_i32))
               when "worley3"
                 NoiseMath.periodic_worley3(su, sv, sw, Math.max(1, spec.period.round.to_i32))
+              when "curl3_x", "curl3_y", "curl3_z", "curl3_mag"
+                eval_curl3_channel(spec.generator, su, sv, sw, Math.max(1, spec.period.round.to_i32))
+              when "fbm_curl3_x", "fbm_curl3_y", "fbm_curl3_z", "fbm_curl3_mag"
+                eval_fbm_curl3_channel(spec.generator, su, sv, sw, Math.max(1, spec.period.round.to_i32), spec.octaves)
               when "constant"
                 spec.value
               else
@@ -239,6 +243,27 @@ module Prism
         val = val ** spec.power if spec.power != 1.0
         val = 1.0 - val if spec.invert?
         NoiseMath.clamp01(val * spec.scale + spec.bias)
+      end
+
+      private def self.eval_curl3_channel(generator : String, u : Float64, v : Float64, w : Float64, period : Int32) : Float64
+        cx, cy, cz = NoiseMath.periodic_curl3(u, v, w, period)
+        case generator
+        when "curl3_x" then (cx * 0.42).clamp(-1.0, 1.0) * 0.5 + 0.5
+        when "curl3_y" then (cy * 0.42).clamp(-1.0, 1.0) * 0.5 + 0.5
+        when "curl3_z" then (cz * 0.42).clamp(-1.0, 1.0) * 0.5 + 0.5
+        else
+          NoiseMath.clamp01(::Math.sqrt(cx * cx + cy * cy + cz * cz) * 0.42)
+        end
+      end
+
+      private def self.eval_fbm_curl3_channel(generator : String, u : Float64, v : Float64, w : Float64, period : Int32, octaves : Int32) : Float64
+        nx, ny, nz, mag = NoiseMath.periodic_fbm_curl3(u, v, w, period, octaves)
+        case generator
+        when "fbm_curl3_x" then nx * 0.5 + 0.5
+        when "fbm_curl3_y" then ny * 0.5 + 0.5
+        when "fbm_curl3_z" then nz * 0.5 + 0.5
+        else                    mag
+        end
       end
 
       private def self.write_image(path : String, image : Luster::Image, format : Luster::Format, bit_depth : Int32) : Nil

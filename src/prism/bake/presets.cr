@@ -11,6 +11,7 @@ module Prism
         "cloud_shape",
         "cloud_lighting",
         "nebula_volume",
+        "nebula_curl",
         "planet_detail",
       ]
 
@@ -22,6 +23,7 @@ module Prism
         case name.strip.downcase
         when "micro_detail"  then [256, 256]
         when "nebula_volume" then [64, 64, 64]
+        when "nebula_curl"   then [128, 128, 128]
         when "vfx_noise", "hyperspace", "molten_crust", "cloud_shape", "cloud_lighting", "planet_detail"
           [512, 512]
         else
@@ -154,6 +156,9 @@ module Prism
           erosion = NoiseMath.mix(w_mid, w_fine, 0.35)
           detail = NoiseMath.clamp01(NoiseMath.periodic_fbm3(u * 2.0 + wx * 0.5, v * 2.0 + wy * 0.5, w * 2.0 + wz * 0.5, 8, 3) * 0.55 + w_fine * 0.45)
           {billow, tendrils, erosion, detail}
+        when "nebula_curl"
+          cx, cy, cz, mag = NoiseMath.periodic_fbm_curl3(u, v, w, 4, 2)
+          {cx * 0.5 + 0.5, cy * 0.5 + 0.5, cz * 0.5 + 0.5, mag}
         else
           raise BakeError.new("Preset '#{preset}' is not a 3D preset")
         end

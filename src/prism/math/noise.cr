@@ -273,10 +273,17 @@ module Prism
     end
 
     def self.periodic_perlin3(u : Float64, v : Float64, w : Float64, period : Int32) : Float64
-      return 0.0 if period <= 0
-      spx = u * period.to_f64
-      spy = v * period.to_f64
-      spz = w * period.to_f64
+      clamp01(periodic_perlin3_grad(u, v, w, period)[0] * 0.5 + 0.5)
+    end
+
+    # Evaluates periodic quintic Perlin noise on `[0, 1)^3` along with its
+    # exact analytical spatial gradient `{val, dval_du, dval_dv, dval_dw}`, where `val ∈ [-1, 1]`.
+    def self.periodic_perlin3_grad(u : Float64, v : Float64, w : Float64, period : Int32) : {Float64, Float64, Float64, Float64}
+      return {0.0, 0.0, 0.0, 0.0} if period <= 0
+      pf = period.to_f64
+      spx = u * pf
+      spy = v * pf
+      spz = w * pf
 
       ix = spx.floor.to_i32
       iy = spy.floor.to_i32
@@ -290,6 +297,14 @@ module Prism
       uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
       uz = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0)
 
+      fxm1 = fx - 1.0
+      fym1 = fy - 1.0
+      fzm1 = fz - 1.0
+
+      dux = 30.0 * fx * fx * fxm1 * fxm1
+      duy = 30.0 * fy * fy * fym1 * fym1
+      duz = 30.0 * fz * fz * fzm1 * fzm1
+
       x0 = wrap_int(ix, period)
       x1 = wrap_int(ix + 1, period)
       y0 = wrap_int(iy, period)
@@ -297,22 +312,92 @@ module Prism
       z0 = wrap_int(iz, period)
       z1 = wrap_int(iz + 1, period)
 
-      n000 = grad3_dot(x0, y0, z0, fx, fy, fz)
-      n100 = grad3_dot(x1, y0, z0, fx - 1.0, fy, fz)
-      n010 = grad3_dot(x0, y1, z0, fx, fy - 1.0, fz)
-      n110 = grad3_dot(x1, y1, z0, fx - 1.0, fy - 1.0, fz)
-      n001 = grad3_dot(x0, y0, z1, fx, fy, fz - 1.0)
-      n101 = grad3_dot(x1, y0, z1, fx - 1.0, fy, fz - 1.0)
-      n011 = grad3_dot(x0, y1, z1, fx, fy - 1.0, fz - 1.0)
-      n111 = grad3_dot(x1, y1, z1, fx - 1.0, fy - 1.0, fz - 1.0)
+      g000x, g000y, g000z = grad3_vec(x0, y0, z0)
+      g100x, g100y, g100z = grad3_vec(x1, y0, z0)
+      g010x, g010y, g010z = grad3_vec(x0, y1, z0)
+      g110x, g110y, g110z = grad3_vec(x1, y1, z0)
+      g001x, g001y, g001z = grad3_vec(x0, y0, z1)
+      g101x, g101y, g101z = grad3_vec(x1, y0, z1)
+      g011x, g011y, g011z = grad3_vec(x0, y1, z1)
+      g111x, g111y, g111z = grad3_vec(x1, y1, z1)
 
-      mx00 = mix(n000, n100, ux)
-      mx10 = mix(n010, n110, ux)
-      mx01 = mix(n001, n101, ux)
-      mx11 = mix(n011, n111, ux)
-      my0 = mix(mx00, mx10, uy)
-      my1 = mix(mx01, mx11, uy)
-      clamp01(mix(my0, my1, uz) * 0.5 + 0.5)
+      n000 = g000x * fx + g000y * fy + g000z * fz
+      n100 = g100x * fxm1 + g100y * fy + g100z * fz
+      n010 = g010x * fx + g010y * fym1 + g010z * fz
+      n110 = g110x * fxm1 + g110y * fym1 + g110z * fz
+      n001 = g001x * fx + g001y * fy + g001z * fzm1
+      n101 = g101x * fxm1 + g101y * fy + g101z * fzm1
+      n011 = g011x * fx + g011y * fym1 + g011z * fzm1
+      n111 = g111x * fxm1 + g111y * fym1 + g111z * fzm1
+
+      k0 = n000
+      k1 = n100 - n000
+      k2 = n010 - n000
+      k3 = n001 - n000
+      k4 = n000 - n100 - n010 + n110
+      k5 = n000 - n010 - n001 + n011
+      k6 = n000 - n100 - n001 + n101
+      k7 = -n000 + n100 + n010 - n110 + n001 - n101 - n011 + n111
+
+      val = k0 + k1 * ux + k2 * uy + k3 * uz + k4 * ux * uy + k5 * uy * uz + k6 * uz * ux + k7 * ux * uy * uz
+
+      gx = mix(mix(mix(g000x, g100x, ux), mix(g010x, g110x, ux), uy), mix(mix(g001x, g101x, ux), mix(g011x, g111x, ux), uy), uz)
+      gy = mix(mix(mix(g000y, g100y, ux), mix(g010y, g110y, ux), uy), mix(mix(g001y, g101y, ux), mix(g011y, g111y, ux), uy), uz)
+      gz = mix(mix(mix(g000z, g100z, ux), mix(g010z, g110z, ux), uy), mix(mix(g001z, g101z, ux), mix(g011z, g111z, ux), uy), uz)
+
+      dfx = gx + dux * (k1 + k4 * uy + k6 * uz + k7 * uy * uz)
+      dfy = gy + duy * (k2 + k5 * uz + k4 * ux + k7 * uz * ux)
+      dfz = gz + duz * (k3 + k6 * ux + k5 * uy + k7 * ux * uy)
+
+      {val, dfx * pf, dfy * pf, dfz * pf}
+    end
+
+    # Evaluates strictly periodic, divergence-free 3D curl noise (`∇ × ψ`) from
+    # three decorrelated periodic vector-potential components on `[0, 1)^3`.
+    def self.periodic_curl3(u : Float64, v : Float64, w : Float64, period : Int32) : {Float64, Float64, Float64}
+      return {0.0, 0.0, 0.0} if period <= 0
+      _, _, dpx_dv, dpx_dw = periodic_perlin3_grad(u, v, w, period)
+      _, dpy_du, _, dpy_dw = periodic_perlin3_grad(u + 0.317, v + 0.613, w + 0.191, period)
+      _, dpz_du, dpz_dv, _ = periodic_perlin3_grad(u + 0.731, v + 0.179, w + 0.523, period)
+
+      inv_p = 1.0 / period.to_f64
+      cx = (dpz_dv - dpy_dw) * inv_p
+      cy = (dpx_dw - dpz_du) * inv_p
+      cz = (dpy_du - dpx_dv) * inv_p
+      {cx, cy, cz}
+    end
+
+    # Evaluates multi-octave periodic divergence-free 3D FBM curl noise on `[0, 1)^3`.
+    # Returns `{nx, ny, nz, mag}` with flow components in `[-1, 1]` and vorticity `mag` in `[0, 1]`.
+    def self.periodic_fbm_curl3(u : Float64, v : Float64, w : Float64, base_period : Int32, octaves : Int32 = 2) : {Float64, Float64, Float64, Float64}
+      return {0.0, 0.0, 0.0, 0.0} if octaves <= 0 || base_period <= 0
+      ax = 0.0
+      ay = 0.0
+      az = 0.0
+      amp = 0.54
+      norm = 0.0
+      p = base_period
+      octaves.times do |idx|
+        shift = idx.to_f64 * 0.19
+        cx, cy, cz = periodic_curl3(u + shift, v + shift * 1.37, w + shift * 0.73, p)
+        ax += amp * cx
+        ay += amp * cy
+        az += amp * cz
+        norm += amp
+        p *= 2
+        amp *= 0.5
+      end
+
+      inv_norm = 1.0 / norm
+      vx = ax * inv_norm
+      vy = ay * inv_norm
+      vz = az * inv_norm
+
+      sx = (vx * 0.42).clamp(-1.0, 1.0)
+      sy = (vy * 0.42).clamp(-1.0, 1.0)
+      sz = (vz * 0.42).clamp(-1.0, 1.0)
+      mag = clamp01(::Math.sqrt(vx * vx + vy * vy + vz * vz) * 0.42)
+      {sx, sy, sz, mag}
     end
 
     def self.periodic_worley3(u : Float64, v : Float64, w : Float64, period : Int32) : Float64
@@ -365,7 +450,7 @@ module Prism
       clamp01(val / norm)
     end
 
-    private def self.grad3_dot(ix : Int32, iy : Int32, iz : Int32, dx : Float64, dy : Float64, dz : Float64) : Float64
+    private def self.grad3_vec(ix : Int32, iy : Int32, iz : Int32) : {Float64, Float64, Float64}
       rx, ry, rz = hash33(ix, iy, iz)
       gx = rx * 2.0 - 1.0
       gy = ry * 2.0 - 1.0
@@ -373,12 +458,14 @@ module Prism
       len = ::Math.sqrt(gx * gx + gy * gy + gz * gz)
       if len > 1e-8
         inv = 1.0 / len
-        gx *= inv
-        gy *= inv
-        gz *= inv
+        {gx * inv, gy * inv, gz * inv}
       else
-        gx, gy, gz = 1.0, 0.0, 0.0
+        {1.0, 0.0, 0.0}
       end
+    end
+
+    private def self.grad3_dot(ix : Int32, iy : Int32, iz : Int32, dx : Float64, dy : Float64, dz : Float64) : Float64
+      gx, gy, gz = grad3_vec(ix, iy, iz)
       gx * dx + gy * dy + gz * dz
     end
   end

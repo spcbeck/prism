@@ -88,8 +88,24 @@ module Prism
         lut_path : String,
         res_root : String? = nil,
       ) : String
-        import_path = "#{lut_path}.import"
-        source_res = to_res_path(lut_path, res_root)
+        write_hdr_import(lut_path, mipmaps: false, res_root: res_root)
+      end
+
+      def self.write_hdr_ibl_import(
+        image_path : String,
+        mipmaps : Bool = false,
+        res_root : String? = nil,
+      ) : String
+        write_hdr_import(image_path, mipmaps: mipmaps, res_root: res_root)
+      end
+
+      private def self.write_hdr_import(
+        image_path : String,
+        mipmaps : Bool,
+        res_root : String?,
+      ) : String
+        import_path = "#{image_path}.import"
+        source_res = to_res_path(image_path, res_root)
 
         content = String.build do |io|
           io << "[remap]\n\n"
@@ -104,7 +120,7 @@ module Prism
           io << "compress/mode=0\n"
           io << "compress/hdr_compression=0\n"
           io << "compress/normal_map=0\n"
-          io << "mipmaps/generate=false\n"
+          io << "mipmaps/generate=#{mipmaps ? "true" : "false"}\n"
           io << "process/hdr_as_srgb=false\n"
           io << "process/hdr_clamp_exposure=false\n"
           io << "detect_3d/compress_to=0\n"

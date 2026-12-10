@@ -1,10 +1,10 @@
 name: prism
-version: 0.1.1
+version: 0.2.0
 authors:
   - Sean Beck <spbeck@gmail.com>
 
 description: |
-  Pure-Crystal shader optimizer, static GPU budget auditor, offline procedural noise/volume baker, and physical atmosphere LUT precomputer targeting Godot 4.
+  Pure-Crystal shader optimizer, static/headless Godot GPU validator, offline 2D/3D procedural & volumetric lighting baker, physical atmosphere LUT precomputer, color-grading LUT converter, and sky IBL prefilter targeting Godot 4.
 
 targets:
   prism:

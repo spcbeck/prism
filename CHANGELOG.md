@@ -4,6 +4,22 @@ All notable changes to `prism` are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
+### Added
+* **`prism.vol` (Offline 3D Volumetric Occlusion, Directional Shadows & Scattering LUTs — `Prism::Volume` / `prism vol`):**
+  * Precomputes periodic multi-core Beer-Lambert directional transmittance (`six_axis` 3D slice-sheets) or packed `bent_ao` volumes alongside `128x32` dual-lobe Henyey-Greenstein + Beer-Powder scattering LUTs and `.gdshaderinc` sampling helpers (`prism_vol_sample_six_axis`, `prism_vol_sample_bent_ao`, `prism_vol_sample_scatter_lut`).
+* **Analytic Periodic Divergence-Free 3D Curl Noise (`Prism::NoiseMath` / `prism bake`):**
+  * Added `periodic_perlin3_grad`, `periodic_curl3`, and `periodic_fbm_curl3` using exact quintic Perlin spatial derivatives.
+  * Added built-in `128x128x128` `nebula_curl` 3D preset plus `curl3_x/y/z/mag` and `fbm_curl3_x/y/z/mag` custom channel generators.
+* **`prism.lut` (3D & 2D Color Grading LUT Converter — `Prism::Lut` / `prism lut`):**
+  * Parses Adobe `.cube` 3D LUTs with domain normalization and trilinear resampling, plus parametric exposure/contrast/saturation/temperature/tint/LGG/split-toning presets (`neutral`, `deep_space_cinema`, `nebula_vibrant`, `amber_frontier`, `crimson_alert`, `glacial_void`).
+  * Outputs lossless `3d_strip` / `3d_grid` PNGs with `3d_texture` (`compress/mode=0`, `mipmaps/generate=false`) `.import` sidecars for Godot 4 `Environment.adjustment_color_correction`.
+* **`prism.ibl` (Offline Sky IBL Prefiltering — `Prism::IBL` / `prism ibl`):**
+  * Projects equirect HDR/procedural space skies into Ramamoorthi-Hanrahan L2 SH irradiance maps (`64x32`), Hammersley GGX prefiltered radiance maps (`128x64` Radiance `.hdr` or 5-mip `RGBA16F` `.ktx2`), 16-bit split-sum GGX BRDF integration LUTs, lossless Godot 4 HDR `.import` rules, and `.gdshaderinc` helpers.
+* **Headless Godot 4 Shader Validation (`Prism::Shader::GodotValidator` / `prism check --validate-godot`):**
+  * Batched headless Godot 4 `--headless -s` shader compilation pass reporting `shader.godot_compile_error` diagnostics alongside static GPU complexity checks.
+
 ## [0.1.1] - 2026-12-09
 
 ### Fixed

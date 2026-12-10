@@ -13,6 +13,14 @@ module Prism
         "value3",
         "perlin3",
         "worley3",
+        "curl3_x",
+        "curl3_y",
+        "curl3_z",
+        "curl3_mag",
+        "fbm_curl3_x",
+        "fbm_curl3_y",
+        "fbm_curl3_z",
+        "fbm_curl3_mag",
         "constant",
       }
 

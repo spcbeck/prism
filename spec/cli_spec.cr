@@ -24,6 +24,28 @@ describe Prism::CLI do
       Prism::CLI.run(["bake", "--preset", "vfx_noise", "--size", "16x16", "-o", bake_dir, "--json"], stdout: out_io, stderr: err_io).should eq(0)
       File.file?(File.join(bake_dir, "vfx_noise.png")).should be_true
 
+      vol_dir = File.join(dir, "volumes")
+      vol_out = IO::Memory.new
+      Prism::CLI.run(["vol", "--preset", "nebula_volume", "--size", "8x8x8", "-o", vol_dir, "--emit-import", "--res-root", dir, "--json"], stdout: vol_out, stderr: err_io).should eq(0)
+      File.file?(File.join(vol_dir, "nebula_volume_occ_pos.png")).should be_true
+      File.file?(File.join(vol_dir, "nebula_volume_occ_neg.png")).should be_true
+      File.file?(File.join(vol_dir, "nebula_volume_scatter_lut.png")).should be_true
+      File.file?(File.join(vol_dir, "nebula_volume_vol.gdshaderinc")).should be_true
+
+      lut_dir = File.join(dir, "luts")
+      lut_out = IO::Memory.new
+      Prism::CLI.run(["lut", "--preset", "deep_space_cinema", "--size", "8", "-o", lut_dir, "--emit-import", "--res-root", dir, "--json"], stdout: lut_out, stderr: err_io).should eq(0)
+      File.file?(File.join(lut_dir, "deep_space_cinema.png")).should be_true
+      File.file?(File.join(lut_dir, "deep_space_cinema.png.import")).should be_true
+
+      ibl_dir = File.join(dir, "ibl")
+      ibl_out = IO::Memory.new
+      Prism::CLI.run(["ibl", "--preset", "deep_space", "-o", ibl_dir, "--emit-brdf-lut", "--emit-import", "--res-root", dir, "--json"], stdout: ibl_out, stderr: err_io).should eq(0)
+      File.file?(File.join(ibl_dir, "deep_space_irradiance.hdr")).should be_true
+      File.file?(File.join(ibl_dir, "deep_space_radiance.hdr")).should be_true
+      File.file?(File.join(ibl_dir, "deep_space_brdf_lut.png")).should be_true
+      File.file?(File.join(ibl_dir, "deep_space_ibl.gdshaderinc")).should be_true
+
       shader_src_dir = File.join(dir, "shaders_src")
       Dir.mkdir_p(shader_src_dir)
       shader_path = File.join(shader_src_dir, "fx.gdshader")

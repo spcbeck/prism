@@ -26,6 +26,12 @@ module Prism
         run_bake(rest, stdout)
       when "atmo"
         run_atmo(rest, stdout)
+      when "vol"
+        run_volume(rest, stdout)
+      when "lut"
+        run_lut(rest, stdout)
+      when "ibl"
+        run_ibl(rest, stdout)
       when "shader"
         run_shader(rest, stdout)
       when "check"
@@ -52,6 +58,9 @@ module Prism
           init [DIR]                  Scaffold starter *.prism.yml and *.atmo.yml recipes
           bake [PATH] [options]       Bake 2D/3D procedural textures from recipes or presets
           atmo [PATH] [options]       Precompute physical atmosphere transmittance & multi-scattering LUTs
+          vol [PATH] [options]        Bake 3D directional shadow, AO & dual-lobe scattering volumes (*.vol.yml)
+          lut [PATH] [options]        Convert .cube or *.lut.yml grades into Godot 4 3D/2D color-grading strips
+          ibl [PATH] [options]        Bake L2 SH irradiance, GGX radiance & split-sum BRDF sky IBL maps (*.ibl.yml)
           shader cook IN -o OUT       Bundle includes, fold specialized uniforms, strip dead helpers
           check PATH... [options]     Audit shaders against Godot 4 / mobile GPU budgets (exit 2 on fail)
           inspect PATH... [options]   Report static shader complexity metrics
@@ -258,6 +267,284 @@ module Prism
       0
     end
 
+    private def self.run_volume(args : Array(String), stdout : IO) : Int32
+      out_dir = "./out"
+      include_dir : String? = nil
+      no_include = false
+      no_lut = false
+      preset_opt : String? = nil
+      mode_opt : String? = nil
+      size_opt : String? = nil
+      format_opt : String? = nil
+      emit_import = false
+      res_root : String? = nil
+      jobs = Parallel.default_jobs
+      json_out = false
+
+      positional, help_shown = parse_options(args, stdout) do |p|
+        p.banner = "Usage: prism vol [RECIPE_OR_PRESET] [-o OUT_DIR] [options]"
+        p.on("-o DIR", "--out DIR", "Output volume directory (default ./out)") { |v| out_dir = v }
+        p.on("--preset NAME", "Source 3D preset (e.g., nebula_volume)") { |v| preset_opt = v }
+        p.on("--mode MODE", "Lighting mode: six_axis or bent_ao") { |v| mode_opt = v }
+        p.on("--size WxHxD", "Override output dimensions (WxHxD)") { |v| size_opt = v }
+        p.on("--format FMT", "Volume format: png or ktx2") { |v| format_opt = v }
+        p.on("--emit-include DIR", "Write matching .gdshaderinc helper into DIR") { |v| include_dir = v }
+        p.on("--no-include", "Skip writing .gdshaderinc helper") { no_include = true }
+        p.on("--no-lut", "Skip writing dual-lobe scatter LUT") { no_lut = true }
+        p.on("--emit-import", "Write Godot 4 .import sidecars") { emit_import = true }
+        p.on("--res-root DIR", "Godot project root for res:// paths in .import") { |v| res_root = v }
+        p.on("-j N", "--jobs N", "Worker count") { |v| jobs = Math.max(1, v.to_i32) }
+        p.on("--json", "Emit JSON output") { json_out = true }
+      end
+      return 0 if help_shown
+
+      mode_val = mode_opt
+      fmt_override = format_opt.try { |s| Luster::Format.parse(s) }
+      dims_override = size_opt.try do |s|
+        d = Bake::Recipe.parse_dimensions(s)
+        raise ValidationError.new("Volume --size must be WxHxD (got '#{s}')") unless d.size == 3
+        d
+      end
+
+      recipes = [] of Volume::Recipe
+      if pname = preset_opt
+        src_dims = Bake::Presets.default_dimensions(pname)
+        recipes << Volume::Recipe.new(
+          name: pname,
+          preset: pname,
+          source_dimensions: src_dims,
+          output_dimensions: dims_override || [32, 32, 32],
+          mode: mode_val || "six_axis",
+          format: fmt_override || Luster::Format::PNG,
+          emit_scatter_lut: !no_lut,
+          emit_gdshaderinc: !no_include,
+          emit_godot_import: emit_import
+        )
+      elsif positional.empty?
+        raise ValidationError.new("Specify a *.vol.yml recipe path/directory or --preset NAME")
+      else
+        positional.each do |target|
+          if File.file?(target)
+            r = Volume::Recipe.load_file(target)
+            recipes << override_volume_recipe(r, dims_override, mode_val, fmt_override, no_lut ? false : nil, no_include ? false : nil, emit_import ? true : nil)
+          elsif Dir.exists?(target)
+            files = Dir.glob(File.join(target, "**", "*.vol.{yml,yaml}")).sort!
+            raise ValidationError.new("No *.vol.yml files found under '#{target}'") if files.empty?
+            files.each do |f|
+              r = Volume::Recipe.load_file(f)
+              recipes << override_volume_recipe(r, dims_override, mode_val, fmt_override, no_lut ? false : nil, no_include ? false : nil, emit_import ? true : nil)
+            end
+          elsif Bake::Presets.exists?(target)
+            src_dims = Bake::Presets.default_dimensions(target)
+            recipes << Volume::Recipe.new(
+              name: target.strip.downcase,
+              preset: target,
+              source_dimensions: src_dims,
+              output_dimensions: dims_override || [32, 32, 32],
+              mode: mode_val || "six_axis",
+              format: fmt_override || Luster::Format::PNG,
+              emit_scatter_lut: !no_lut,
+              emit_gdshaderinc: !no_include,
+              emit_godot_import: emit_import
+            )
+          else
+            raise ValidationError.new("Volume recipe or preset not found: '#{target}'")
+          end
+        end
+      end
+
+      results = recipes.map do |r|
+        Volume::Baker.bake(r, output_dir: out_dir, include_dir: include_dir, jobs: jobs, res_root: res_root, source_root: res_root)
+      end
+
+      if json_out
+        stdout.puts(results.to_json)
+      else
+        results.each do |res|
+          dim_str = res.output_dimensions.join("x")
+          stdout.puts "Baked volume '#{res.name}' (#{res.mode}, #{dim_str}) -> #{res.output_paths.join(", ")} (#{format_bytes(res.total_disk_bytes)}, BC7=#{format_bytes(res.bc7_vram_bytes)}, #{res.elapsed_ms}ms)"
+          if lp = res.scatter_lut_path
+            stdout.puts "  lut:     #{lp}"
+          end
+          if inc = res.include_path
+            stdout.puts "  include: #{inc}"
+          end
+        end
+      end
+      0
+    end
+
+    private def self.run_lut(args : Array(String), stdout : IO) : Int32
+      out_dir = "./out"
+      preset_opt : String? = nil
+      size_opt : Int32? = nil
+      layout_opt : String? = nil
+      bit_depth_opt : Int32? = nil
+      emit_import = false
+      res_root_opt : String? = nil
+      jobs = Parallel.default_jobs
+      json_out = false
+
+      positional, help_shown = parse_options(args, stdout) do |p|
+        p.banner = "Usage: prism lut [RECIPE_CUBE_OR_PRESET] [-o OUT_DIR] [options]"
+        p.on("-o DIR", "--out DIR", "Output LUT directory (default ./out)") { |v| out_dir = v }
+        p.on("--preset NAME", "Built-in LUT preset (#{Lut::Presets::NAMES.join(", ")})") { |v| preset_opt = v }
+        p.on("--size N", "LUT cube size 2..65 (default 32)") { |v| size_opt = v.to_i32 }
+        p.on("--layout LAYOUT", "Output layout: 3d_strip, 3d_grid, or 2d_strip") { |v| layout_opt = v }
+        p.on("--bit-depth BITS", "PNG bit depth: 8 or 16") { |v| bit_depth_opt = v.to_i32 }
+        p.on("--emit-import", "Write Godot 4 .import sidecars") { emit_import = true }
+        p.on("--res-root DIR", "Godot project root for res:// paths in .import") { |v| res_root_opt = v }
+        p.on("-j N", "--jobs N", "Worker count") { |v| jobs = Math.max(1, v.to_i32) }
+        p.on("--json", "Emit JSON output") { json_out = true }
+      end
+      return 0 if help_shown
+
+      preset_val = preset_opt
+      size_val = size_opt
+      layout_val = layout_opt
+      depth_val = bit_depth_opt
+      res_root_val = res_root_opt
+
+      recipes = [] of Lut::Recipe
+      if pname = preset_val
+        recipes << Lut::Recipe.preset(
+          pname,
+          size: size_val || 32,
+          layout: layout_val || "3d_strip",
+          bit_depth: depth_val || 8,
+          emit_godot_import: emit_import
+        )
+      elsif positional.empty?
+        raise ValidationError.new("Specify a *.lut.yml / *.cube path or --preset NAME")
+      else
+        positional.each do |target|
+          if File.file?(target)
+            Lut::Recipe.load_file(target).each do |r|
+              recipes << override_lut_recipe(r, size_val, layout_val, depth_val, emit_import ? true : nil)
+            end
+          elsif Dir.exists?(target)
+            files = (Dir.glob(File.join(target, "**", "*.lut.{yml,yaml}")) + Dir.glob(File.join(target, "**", "*.cube"))).uniq!.sort!
+            raise ValidationError.new("No *.lut.yml or *.cube files found under '#{target}'") if files.empty?
+            files.each do |f|
+              Lut::Recipe.load_file(f).each do |r|
+                recipes << override_lut_recipe(r, size_val, layout_val, depth_val, emit_import ? true : nil)
+              end
+            end
+          elsif Lut::Presets.exists?(target)
+            recipes << Lut::Recipe.preset(
+              target,
+              size: size_val || 32,
+              layout: layout_val || "3d_strip",
+              bit_depth: depth_val || 8,
+              emit_godot_import: emit_import
+            )
+          else
+            raise ValidationError.new("LUT recipe, .cube file, or preset not found: '#{target}'")
+          end
+        end
+      end
+
+      results = recipes.map { |r| Lut::Baker.bake(r, output_dir: out_dir, jobs: jobs, res_root: res_root_val) }
+
+      if json_out
+        stdout.puts(results.to_json)
+      else
+        results.each do |res|
+          stdout.puts "Baked LUT '#{res.name}' (#{res.size}^3, #{res.layout}) -> #{res.output_path} (#{format_bytes(res.disk_bytes)}, #{res.elapsed_ms}ms)"
+        end
+      end
+      0
+    end
+
+    private def self.run_ibl(args : Array(String), stdout : IO) : Int32
+      out_dir = "./out"
+      include_opt : String? = nil
+      no_include = false
+      emit_brdf = false
+      preset_opt : String? = nil
+      format_opt : String? = nil
+      emit_import = false
+      res_root_opt : String? = nil
+      jobs = Parallel.default_jobs
+      json_out = false
+
+      positional, help_shown = parse_options(args, stdout) do |p|
+        p.banner = "Usage: prism ibl [RECIPE_OR_PRESET] [-o OUT_DIR] [options]"
+        p.on("-o DIR", "--out DIR", "Output IBL directory (default ./out)") { |v| out_dir = v }
+        p.on("--preset NAME", "Built-in sky IBL preset (#{IBL::Recipe::PRESET_NAMES.join(", ")})") { |v| preset_opt = v }
+        p.on("--format FMT", "Output format: hdr or ktx2") { |v| format_opt = v }
+        p.on("--emit-brdf-lut", "Bake split-sum GGX BRDF integration LUT") { emit_brdf = true }
+        p.on("--emit-include DIR", "Write matching .gdshaderinc helper into DIR") { |v| include_opt = v }
+        p.on("--no-include", "Skip writing .gdshaderinc helper") { no_include = true }
+        p.on("--emit-import", "Write Godot 4 .import sidecars") { emit_import = true }
+        p.on("--res-root DIR", "Godot project root for res:// paths in .import") { |v| res_root_opt = v }
+        p.on("-j N", "--jobs N", "Worker count") { |v| jobs = Math.max(1, v.to_i32) }
+        p.on("--json", "Emit JSON output") { json_out = true }
+      end
+      return 0 if help_shown
+
+      fmt_override = format_opt.try { |s| Luster::Format.parse(s) }
+      preset_val = preset_opt
+      include_val = include_opt
+      res_root_val = res_root_opt
+
+      recipes = [] of IBL::Recipe
+      if pname = preset_val
+        recipes << IBL::Recipe.preset(
+          pname,
+          format: fmt_override || Luster::Format::HDR,
+          emit_brdf_lut: emit_brdf,
+          emit_gdshaderinc: !no_include,
+          emit_godot_import: emit_import
+        )
+      elsif positional.empty?
+        raise ValidationError.new("Specify an *.ibl.yml recipe path or --preset NAME")
+      else
+        positional.each do |target|
+          if File.file?(target)
+            r = IBL::Recipe.load_file(target)
+            recipes << override_ibl_recipe(r, fmt_override, emit_brdf ? true : nil, no_include ? false : nil, emit_import ? true : nil)
+          elsif Dir.exists?(target)
+            files = Dir.glob(File.join(target, "**", "*.ibl.{yml,yaml}")).sort!
+            raise ValidationError.new("No *.ibl.yml files found under '#{target}'") if files.empty?
+            files.each do |f|
+              r = IBL::Recipe.load_file(f)
+              recipes << override_ibl_recipe(r, fmt_override, emit_brdf ? true : nil, no_include ? false : nil, emit_import ? true : nil)
+            end
+          elsif IBL::Recipe::PRESET_NAMES.includes?(target.strip.downcase)
+            recipes << IBL::Recipe.preset(
+              target,
+              format: fmt_override || Luster::Format::HDR,
+              emit_brdf_lut: emit_brdf,
+              emit_gdshaderinc: !no_include,
+              emit_godot_import: emit_import
+            )
+          else
+            raise ValidationError.new("IBL recipe or preset not found: '#{target}'")
+          end
+        end
+      end
+
+      results = recipes.map do |r|
+        IBL::Baker.bake(r, output_dir: out_dir, include_dir: include_val, jobs: jobs, res_root: res_root_val, source_root: res_root_val)
+      end
+
+      if json_out
+        stdout.puts(results.to_json)
+      else
+        results.each do |res|
+          stdout.puts "Baked IBL '#{res.name}' (#{res.format}) -> #{res.irradiance_path}, #{res.radiance_path} (#{format_bytes(res.total_disk_bytes)}, #{res.elapsed_ms}ms)"
+          if bp = res.brdf_lut_path
+            stdout.puts "  brdf:    #{bp}"
+          end
+          if inc = res.include_path
+            stdout.puts "  include: #{inc}"
+          end
+        end
+      end
+      0
+    end
+
     private def self.run_shader(args : Array(String), stdout : IO) : Int32
       if args.empty? || args.first == "-h" || args.first == "--help"
         stdout.puts "Usage: prism shader cook <input_file_or_dir> -o <output_file_or_dir> [options]"
@@ -345,6 +632,9 @@ module Prism
 
     private def self.run_check(args : Array(String), stdout : IO) : Int32
       opts = Shader::CheckOptions.new
+      validate_godot = false
+      godot_bin_opt : String? = nil
+      res_root_opt : String? = nil
       jobs = Parallel.default_jobs
       json_out = false
 
@@ -371,6 +661,9 @@ module Prism
         p.on("--warn-mobile-screen-texture", "Warn on hint_screen_texture usage") { opts.warn_screen_texture_on_mobile = true }
         p.on("--forbid-baked-branch", "Error if unspecialized use_baked_* flags exist") { opts.forbid_runtime_baked_branch = true }
         p.on("--forbid-duplicate-helpers", "Warn on duplicate helper function bodies across shaders") { opts.forbid_duplicate_helpers = true }
+        p.on("--validate-godot", "Validate shaders against headless Godot 4 compiler") { validate_godot = true }
+        p.on("--godot-bin PATH", "Path to Godot 4 binary for --validate-godot") { |v| godot_bin_opt = v; validate_godot = true }
+        p.on("--res-root DIR", "Godot project root for --validate-godot") { |v| res_root_opt = v }
         p.on("--strict", "Treat warnings as check failures (exit code 2)") { opts.strict = true }
         p.on("-j N", "--jobs N", "Worker count") { |v| jobs = Math.max(1, v.to_i32) }
         p.on("--json", "Emit JSON report") { json_out = true }
@@ -378,7 +671,31 @@ module Prism
       return 0 if help_shown
       raise ValidationError.new("Specify one or more shader files or directories to check") if positional.empty?
 
+      res_root_val = res_root_opt
+      godot_bin_val = godot_bin_opt
       report = Shader::Checker.check_paths(positional, options: opts, jobs: jobs)
+      if validate_godot
+        paths = Shader::Analyzer.collect_files(positional)
+        godot_issues = Shader::GodotValidator.validate(
+          paths,
+          project_root: res_root_val || ".",
+          godot_bin: godot_bin_val
+        )
+        unless godot_issues.empty?
+          merged_issues = report.issues + godot_issues
+          errors = merged_issues.count(&.severity.error?)
+          warnings = merged_issues.count(&.severity.warning?)
+          passed = errors == 0 && (!opts.strict? || warnings == 0)
+          report = Shader::CheckReport.new(
+            files_checked: report.files_checked,
+            passed: passed,
+            error_count: errors,
+            warning_count: warnings,
+            metrics: report.metrics,
+            issues: merged_issues
+          )
+        end
+      end
 
       if json_out
         stdout.puts(report.to_json)
@@ -514,6 +831,108 @@ module Prism
         format: fmt || base.format,
         emit_gdshaderinc: emit_inc.nil? ? base.emit_gdshaderinc? : emit_inc,
         emit_godot_import: emit_imp.nil? ? base.emit_godot_import? : emit_imp
+      )
+    end
+
+    private def self.override_volume_recipe(
+      base : Volume::Recipe,
+      dims : Array(Int32)?,
+      mode : String?,
+      fmt : Luster::Format?,
+      emit_lut : Bool?,
+      emit_inc : Bool?,
+      emit_imp : Bool?,
+    ) : Volume::Recipe
+      return base if dims.nil? && mode.nil? && fmt.nil? && emit_lut.nil? && emit_inc.nil? && emit_imp.nil?
+      Volume::Recipe.new(
+        name: base.name,
+        source_volume: base.source_volume,
+        preset: base.preset,
+        source_dimensions: base.source_dimensions,
+        source_slice_layout: base.source_slice_layout,
+        output_dimensions: dims || base.output_dimensions,
+        output_slice_layout: dims ? nil : base.output_slice_layout,
+        mode: mode || base.mode,
+        density_weights: base.density_weights,
+        erosion_weight: base.erosion_weight,
+        detail_weight: base.detail_weight,
+        density_threshold: base.density_threshold,
+        sigma_t: base.sigma_t,
+        march_steps: base.march_steps,
+        march_distance: base.march_distance,
+        ao_rays: base.ao_rays,
+        ao_steps: base.ao_steps,
+        ao_distance: base.ao_distance,
+        multiscatter_sigma_scale: base.multiscatter_sigma_scale,
+        hg_forward_g: base.hg_forward_g,
+        hg_back_g: base.hg_back_g,
+        hg_blend: base.hg_blend,
+        scatter_lut_size: base.scatter_lut_size,
+        format: fmt || base.format,
+        emit_scatter_lut: emit_lut.nil? ? base.emit_scatter_lut? : emit_lut,
+        emit_gdshaderinc: emit_inc.nil? ? base.emit_gdshaderinc? : emit_inc,
+        emit_godot_import: emit_imp.nil? ? base.emit_godot_import? : emit_imp,
+        vram_compress: base.vram_compress?
+      )
+    end
+
+    private def self.override_lut_recipe(
+      base : Lut::Recipe,
+      size : Int32?,
+      layout : String?,
+      bit_depth : Int32?,
+      emit_imp : Bool?,
+    ) : Lut::Recipe
+      return base if size.nil? && layout.nil? && bit_depth.nil? && emit_imp.nil?
+      Lut::Recipe.new(
+        name: base.name,
+        preset: base.preset,
+        source_cube: base.source_cube,
+        size: size || base.size,
+        layout: layout || base.layout,
+        format: base.format,
+        bit_depth: bit_depth || base.bit_depth,
+        emit_godot_import: emit_imp.nil? ? base.emit_godot_import? : emit_imp,
+        grade: base.grade,
+        output: base.output
+      )
+    end
+
+    private def self.override_ibl_recipe(
+      base : IBL::Recipe,
+      fmt : Luster::Format?,
+      emit_brdf : Bool?,
+      emit_inc : Bool?,
+      emit_imp : Bool?,
+    ) : IBL::Recipe
+      return base if fmt.nil? && emit_brdf.nil? && emit_inc.nil? && emit_imp.nil?
+      IBL::Recipe.new(
+        name: base.name,
+        preset: base.preset,
+        source_sky: base.source_sky,
+        source_width: base.source_width,
+        source_height: base.source_height,
+        irradiance_width: base.irradiance_width,
+        irradiance_height: base.irradiance_height,
+        radiance_width: base.radiance_width,
+        radiance_height: base.radiance_height,
+        radiance_samples: base.radiance_samples,
+        radiance_roughness: base.radiance_roughness,
+        brdf_size: base.brdf_size,
+        brdf_samples: base.brdf_samples,
+        format: fmt || base.format,
+        emit_brdf_lut: emit_brdf.nil? ? base.emit_brdf_lut? : emit_brdf,
+        emit_gdshaderinc: emit_inc.nil? ? base.emit_gdshaderinc? : emit_inc,
+        emit_godot_import: emit_imp.nil? ? base.emit_godot_import? : emit_imp,
+        nebula_primary: base.nebula_primary,
+        nebula_secondary: base.nebula_secondary,
+        nebula_intensity: base.nebula_intensity,
+        dust_lane_strength: base.dust_lane_strength,
+        planet_bounce_color: base.planet_bounce_color,
+        star_dir: base.star_dir,
+        star_color: base.star_color,
+        star_energy: base.star_energy,
+        sky_seed: base.sky_seed
       )
     end
 
