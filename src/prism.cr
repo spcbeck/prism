@@ -27,7 +27,7 @@ require "./prism/shader/cooker"
 # Pure-Crystal shader optimizer, static GPU budget auditor, offline procedural
 # 2D/3D texture baker, and physical atmosphere LUT precomputer targeting Godot 4.
 module Prism
-  VERSION = "0.4.0"
+  VERSION = "0.5.0"
 
   alias Severity = Luster::Severity
   alias AuditIssue = Luster::AuditIssue
