@@ -148,13 +148,17 @@ module Prism
         sw = recipe.sheet_width
         sh = recipe.sheet_height
 
+        preset = recipe.preset
+        if preset == "stbn"
+          return STBN.render_3d_sheet(w, h, d, cols, sw, sh, jobs: jobs)
+        end
+
         img = Luster::Image.new(sw, sh, Luster::ColorSpace::Linear)
         pix = img.pixels
         inv_w = 1.0 / w.to_f64
         inv_h = 1.0 / h.to_f64
         inv_d = 1.0 / d.to_f64
 
-        preset = recipe.preset
         channels = recipe.channels
 
         Parallel.each_index(d, jobs: jobs) do |z|

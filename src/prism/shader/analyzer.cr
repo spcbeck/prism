@@ -45,10 +45,18 @@ module Prism
 
         shader_type = clean[/^\s*shader_type\s+([A-Za-z_]\w*)\s*;/m, 1]? || "compute_or_glsl"
         render_modes = [] of String
-        if rm = clean[/^\s*render_mode\s+([^;]+);/m, 1]?
-          rm.split(',').each do |part|
+        clean.scan(/^\s*render_mode\s+([^;]+);/m) do |match|
+          match[1].split(',').each do |part|
             trimmed = part.strip
             render_modes << trimmed unless trimmed.empty?
+          end
+        end
+
+        stencil_modes = [] of String
+        clean.scan(/^\s*stencil_mode\s+([^;]+);/m) do |match|
+          match[1].split(',').each do |part|
+            trimmed = part.strip
+            stencil_modes << trimmed unless trimmed.empty?
           end
         end
 
@@ -79,6 +87,9 @@ module Prism
         discards = clean.scan(/\bdiscard\s*;/).size
         uses_depth_texture = clean.includes?("hint_depth_texture")
         uses_screen_texture = clean.includes?("hint_screen_texture")
+        uses_stencil = !stencil_modes.empty?
+        uses_depth_test_inverted = render_modes.includes?("depth_test_inverted")
+        uses_hdr_output_clamp = detect_hdr_output_clamp?(clean)
 
         consts = extract_int_constants(clean)
         loops, max_loop_iter, max_nested_prod = analyze_loops(clean, consts)
@@ -100,6 +111,7 @@ module Prism
           lines: lines,
           bytes: bytes,
           render_modes: render_modes,
+          stencil_modes: stencil_modes,
           uniforms: total_uniforms,
           instance_uniforms: instance_uniforms,
           uniform_names: uniform_names,
@@ -112,10 +124,19 @@ module Prism
           discards: discards,
           uses_depth_texture: uses_depth_texture,
           uses_screen_texture: uses_screen_texture,
+          uses_stencil: uses_stencil,
+          uses_depth_test_inverted: uses_depth_test_inverted,
+          uses_hdr_output_clamp: uses_hdr_output_clamp,
           use_baked_flags: use_baked_flags,
           helper_functions: helper_names,
           helper_fingerprints: fingerprints
         )
+      end
+
+      private HDR_CLAMP_RE = /\b(?:EMISSION|COLOR)(?:\.(?:[rgba]{1,4}|[xyz]{1,3}))?\s*=\s*clamp\s*\([^;]*,\s*(?:vec[34]\(\s*)?0(?:\.0*)?f?\s*\)?\s*,\s*(?:vec[34]\(\s*)?1(?:\.0*)?f?\s*\)?\s*\)/m
+
+      private def self.detect_hdr_output_clamp?(clean : String) : Bool
+        clean.matches?(HDR_CLAMP_RE)
       end
 
       private def self.extract_int_constants(clean : String) : Hash(String, Int32)

@@ -463,6 +463,8 @@ module Prism
       emit_brdf = false
       preset_opt : String? = nil
       format_opt : String? = nil
+      ktx2_mode_opt : String? = nil
+      ktx2_quality_opt : Int32? = nil
       emit_import = false
       res_root_opt : String? = nil
       jobs = Parallel.default_jobs
@@ -473,6 +475,8 @@ module Prism
         p.on("-o DIR", "--out DIR", "Output IBL directory (default ./out)") { |v| out_dir = v }
         p.on("--preset NAME", "Built-in sky IBL preset (#{IBL::Recipe::PRESET_NAMES.join(", ")})") { |v| preset_opt = v }
         p.on("--format FMT", "Output format: hdr or ktx2") { |v| format_opt = v }
+        p.on("--ktx2-mode MODE", "HDR KTX2 encoding mode: uastc_hdr_4x4 or uastc_hdr_6x6i") { |v| ktx2_mode_opt = v }
+        p.on("--ktx2-quality Q", "HDR KTX2 quality 1..100 (default 85)") { |v| ktx2_quality_opt = v.to_i32 }
         p.on("--emit-brdf-lut", "Bake split-sum GGX BRDF integration LUT") { emit_brdf = true }
         p.on("--emit-include DIR", "Write matching .gdshaderinc helper into DIR") { |v| include_opt = v }
         p.on("--no-include", "Skip writing .gdshaderinc helper") { no_include = true }
@@ -484,6 +488,8 @@ module Prism
       return 0 if help_shown
 
       fmt_override = format_opt.try { |s| Luster::Format.parse(s) }
+      ktx2_mode_override = ktx2_mode_opt.try { |s| Luster::Ktx2Mode.parse(s) }
+      ktx2_quality_override = ktx2_quality_opt
       preset_val = preset_opt
       include_val = include_opt
       res_root_val = res_root_opt
@@ -495,7 +501,9 @@ module Prism
           format: fmt_override || Luster::Format::HDR,
           emit_brdf_lut: emit_brdf,
           emit_gdshaderinc: !no_include,
-          emit_godot_import: emit_import
+          emit_godot_import: emit_import,
+          ktx2_mode: ktx2_mode_override,
+          ktx2_quality: ktx2_quality_override || 85
         )
       elsif positional.empty?
         raise ValidationError.new("Specify an *.ibl.yml recipe path or --preset NAME")
@@ -503,13 +511,13 @@ module Prism
         positional.each do |target|
           if File.file?(target)
             r = IBL::Recipe.load_file(target)
-            recipes << override_ibl_recipe(r, fmt_override, emit_brdf ? true : nil, no_include ? false : nil, emit_import ? true : nil)
+            recipes << override_ibl_recipe(r, fmt_override, emit_brdf ? true : nil, no_include ? false : nil, emit_import ? true : nil, ktx2_mode_override, ktx2_quality_override)
           elsif Dir.exists?(target)
             files = Dir.glob(File.join(target, "**", "*.ibl.{yml,yaml}")).sort!
             raise ValidationError.new("No *.ibl.yml files found under '#{target}'") if files.empty?
             files.each do |f|
               r = IBL::Recipe.load_file(f)
-              recipes << override_ibl_recipe(r, fmt_override, emit_brdf ? true : nil, no_include ? false : nil, emit_import ? true : nil)
+              recipes << override_ibl_recipe(r, fmt_override, emit_brdf ? true : nil, no_include ? false : nil, emit_import ? true : nil, ktx2_mode_override, ktx2_quality_override)
             end
           elsif IBL::Recipe::PRESET_NAMES.includes?(target.strip.downcase)
             recipes << IBL::Recipe.preset(
@@ -517,7 +525,9 @@ module Prism
               format: fmt_override || Luster::Format::HDR,
               emit_brdf_lut: emit_brdf,
               emit_gdshaderinc: !no_include,
-              emit_godot_import: emit_import
+              emit_godot_import: emit_import,
+              ktx2_mode: ktx2_mode_override,
+              ktx2_quality: ktx2_quality_override || 85
             )
           else
             raise ValidationError.new("IBL recipe or preset not found: '#{target}'")
@@ -641,11 +651,14 @@ module Prism
       positional, help_shown = parse_options(args, stdout) do |p|
         p.banner = "Usage: prism check <path...> [options]"
         p.on("--target TARGET", "Target engine: godot4 or generic") { |v| opts.target = Luster::Target.parse(v) }
-        p.on("--profile PROFILE", "Check profile: desktop or mobile") do |v|
+        p.on("--profile PROFILE", "Check profile: desktop, mobile, or hdr") do |v|
           opts.profile = v.strip.downcase
           if opts.profile == "mobile"
             opts.warn_discard_on_mobile = true
             opts.warn_screen_texture_on_mobile = true
+            opts.warn_depth_texture_on_mobile = true
+          elsif opts.profile == "hdr"
+            opts.check_hdr_output = true
           end
         end
         p.on("--max-instance-uniforms N", "Max instance uniforms (default 16)") { |v| opts.max_instance_uniforms = v.to_i32 }
@@ -659,6 +672,8 @@ module Prism
         p.on("--max-discards N", "Max discard statements") { |v| opts.max_discards = v.to_i32 }
         p.on("--warn-mobile-discard", "Warn on fragment discard statements") { opts.warn_discard_on_mobile = true }
         p.on("--warn-mobile-screen-texture", "Warn on hint_screen_texture usage") { opts.warn_screen_texture_on_mobile = true }
+        p.on("--warn-mobile-depth-texture", "Warn on hint_depth_texture usage on mobile TBDR GPUs") { opts.warn_depth_texture_on_mobile = true }
+        p.on("--check-hdr-output", "Warn on [0.0, 1.0] clamps of EMISSION/COLOR for Godot 4.7 HDR Output") { opts.check_hdr_output = true }
         p.on("--forbid-baked-branch", "Error if unspecialized use_baked_* flags exist") { opts.forbid_runtime_baked_branch = true }
         p.on("--forbid-duplicate-helpers", "Warn on duplicate helper function bodies across shaders") { opts.forbid_duplicate_helpers = true }
         p.on("--validate-godot", "Validate shaders against headless Godot 4 compiler") { validate_godot = true }
@@ -736,7 +751,10 @@ module Prism
       else
         stdout.puts "Inspecting #{metrics.size} shader(s) (#{metrics.sum(&.lines)} lines, #{format_bytes(metrics.sum(&.bytes))}):"
         metrics.sort_by { |m| -m.lines }.each do |m|
-          flags = m.use_baked_flags.empty? ? "" : " [#{m.use_baked_flags.join(",")}]"
+          tags = m.use_baked_flags.dup
+          tags << "stencil" if m.uses_stencil?
+          tags << "hdr_clamp" if m.uses_hdr_output_clamp?
+          flags = tags.empty? ? "" : " [#{tags.join(",")}]"
           stdout.puts "  %-36s %4d lines  inst=%2d  samp=%2d  nest=%3d  disc=%2d%s" % [
             File.basename(m.path), m.lines, m.instance_uniforms, m.samplers, m.max_nested_loop_product, m.discards, flags,
           ]
@@ -904,8 +922,10 @@ module Prism
       emit_brdf : Bool?,
       emit_inc : Bool?,
       emit_imp : Bool?,
+      ktx2_mode : Luster::Ktx2Mode? = nil,
+      ktx2_quality : Int32? = nil,
     ) : IBL::Recipe
-      return base if fmt.nil? && emit_brdf.nil? && emit_inc.nil? && emit_imp.nil?
+      return base if fmt.nil? && emit_brdf.nil? && emit_inc.nil? && emit_imp.nil? && ktx2_mode.nil? && ktx2_quality.nil?
       IBL::Recipe.new(
         name: base.name,
         preset: base.preset,
@@ -921,6 +941,8 @@ module Prism
         brdf_size: base.brdf_size,
         brdf_samples: base.brdf_samples,
         format: fmt || base.format,
+        ktx2_mode: ktx2_mode || base.ktx2_mode,
+        ktx2_quality: ktx2_quality || base.ktx2_quality,
         emit_brdf_lut: emit_brdf.nil? ? base.emit_brdf_lut? : emit_brdf,
         emit_gdshaderinc: emit_inc.nil? ? base.emit_gdshaderinc? : emit_inc,
         emit_godot_import: emit_imp.nil? ? base.emit_godot_import? : emit_imp,

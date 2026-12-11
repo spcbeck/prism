@@ -13,6 +13,7 @@ module Prism
         "nebula_volume",
         "nebula_curl",
         "planet_detail",
+        "stbn",
       ]
 
       def self.exists?(name : String) : Bool
@@ -23,6 +24,7 @@ module Prism
         case name.strip.downcase
         when "micro_detail"  then [256, 256]
         when "nebula_volume" then [64, 64, 64]
+        when "stbn"          then [64, 64, 64]
         when "nebula_curl"   then [128, 128, 128]
         when "vfx_noise", "hyperspace", "molten_crust", "cloud_shape", "cloud_lighting", "planet_detail"
           [512, 512]
@@ -41,13 +43,16 @@ module Prism
         key = name.strip.downcase
         raise ValidationError.new("Unknown bake preset '#{name}' (available: #{NAMES.join(", ")})") unless exists?(key)
         dims = dimensions || default_dimensions(key)
+        is_stbn = key == "stbn"
         Recipe.new(
           name: key,
           preset: key,
           dimensions: dims,
           format: format,
           bit_depth: bit_depth,
-          emit_godot_import: emit_godot_import
+          emit_godot_import: emit_godot_import,
+          vram_compress: !is_stbn,
+          mipmaps: is_stbn ? false : nil
         )
       end
 

@@ -129,6 +129,9 @@ module Prism
         pix = img.pixels
         inv_w = 1.0 / width.to_f64
         inv_h = 1.0 / height.to_f64
+        sh_r = StaticArray(Float64, 9).new { |i| sh[i][0] }
+        sh_g = StaticArray(Float64, 9).new { |i| sh[i][1] }
+        sh_b = StaticArray(Float64, 9).new { |i| sh[i][2] }
 
         height.times do |row|
           theta = (row.to_f64 + 0.5) * inv_h * ::Math::PI
@@ -142,7 +145,7 @@ module Prism
             dx = sin_t * ::Math.cos(phi)
             dz = sin_t * ::Math.sin(phi)
 
-            er, eg, eb = eval_irradiance_sh(sh, dx, dy, dz)
+            er, eg, eb = Prism::SIMD.eval_sh9(sh_r.to_unsafe, sh_g.to_unsafe, sh_b.to_unsafe, dx, dy, dz)
             idx = row_base + col * 4
             pix[idx] = er.to_f32
             pix[idx + 1] = eg.to_f32
@@ -236,10 +239,10 @@ module Prism
         irr_path = File.expand_path(recipe.irradiance_filename, output_dir)
         rad_path = File.expand_path(recipe.radiance_filename, output_dir)
 
-        write_hdr_image(irr_path, [irr_img], recipe.format)
+        write_hdr_image(irr_path, [irr_img], recipe.format, recipe.ktx2_mode, recipe.ktx2_quality)
 
         rad_mips = build_radiance_mips(recipe, source_img, jobs)
-        write_hdr_image(rad_path, rad_mips, recipe.format)
+        write_hdr_image(rad_path, rad_mips, recipe.format, recipe.ktx2_mode, recipe.ktx2_quality)
 
         import_paths = [] of String
         if recipe.emit_godot_import?
@@ -277,8 +280,7 @@ module Prism
           inc_path = ipath
         end
 
-        irr_vram = recipe.irradiance_width.to_i64 * recipe.irradiance_height.to_i64 * 8_i64
-        rad_vram = (recipe.radiance_width.to_i64 * recipe.radiance_height.to_i64 * 8_i64 * 4_i64) // 3_i64
+        irr_vram, rad_vram = estimate_hdr_vram(recipe, rad_mips)
         elapsed_ms = (Time.instant - started).total_milliseconds.round(2)
 
         IblResult.new(
@@ -475,43 +477,7 @@ module Prism
         ndotv : Float64,
         samples : Int32,
       ) : {Float64, Float64}
-        a2 = alpha * alpha
-        inv_samples = 1.0 / samples.to_f64
-        scale_acc = 0.0
-        bias_acc = 0.0
-
-        samples.times do |idx|
-          xi1 = idx.to_f64 * inv_samples
-          xi2 = radical_inverse_vdc(idx.to_u32)
-
-          phi = TWO_PI * xi1
-          cos_theta = ::Math.sqrt((1.0 - xi2) / Math.max(1.0 + (a2 - 1.0) * xi2, 1e-6))
-          sin_theta = ::Math.sqrt(Math.max(1.0 - cos_theta * cos_theta, 0.0))
-
-          hx = ::Math.cos(phi) * sin_theta
-          hz = cos_theta
-
-          vdoth = Math.max(vx * hx + vz * hz, 0.0)
-          lz = 2.0 * vdoth * hz - vz
-
-          ndotl = Math.max(lz, 0.0)
-          ndoth = Math.max(hz, 0.0)
-
-          if ndotl > 0.0
-            g_vis = (geometry_smith_ibl(ndotv, ndotl, k) * vdoth) / Math.max(ndoth * ndotv, 1e-5)
-            fc = (1.0 - vdoth) ** 5.0
-            scale_acc += (1.0 - fc) * g_vis
-            bias_acc += fc * g_vis
-          end
-        end
-
-        {(scale_acc * inv_samples).clamp(0.0, 1.0), (bias_acc * inv_samples).clamp(0.0, 1.0)}
-      end
-
-      private def self.geometry_smith_ibl(ndotv : Float64, ndotl : Float64, k : Float64) : Float64
-        gv = ndotv / (ndotv * (1.0 - k) + k)
-        gl = ndotl / (ndotl * (1.0 - k) + k)
-        gv * gl
+        Prism::SIMD.integrate_brdf_texel(vx, vz, alpha, k, ndotv, samples)
       end
 
       private def self.ggx_half_vector(
@@ -614,21 +580,6 @@ module Prism
         b
       end
 
-      private def self.eval_irradiance_sh(sh : Array({Float64, Float64, Float64}), dx : Float64, dy : Float64, dz : Float64) : {Float64, Float64, Float64}
-        basis = sh_raw_basis(dx, dy, dz)
-        rr = 0.0
-        rg = 0.0
-        rb = 0.0
-        9.times do |idx|
-          coeff = sh[idx]
-          weight = basis[idx]
-          rr += coeff[0] * weight
-          rg += coeff[1] * weight
-          rb += coeff[2] * weight
-        end
-        {Math.max(0.0, rr), Math.max(0.0, rg), Math.max(0.0, rb)}
-      end
-
       private def self.resolve_source_path(src : String, source_root : String?) : String
         return src if Path[src].absolute?
         if root = source_root
@@ -638,16 +589,49 @@ module Prism
         File.expand_path(src)
       end
 
-      private def self.write_hdr_image(path : String, mips : Array(Luster::Image), format : Luster::Format) : Nil
+      private def self.estimate_hdr_vram(recipe : Recipe, rad_mips : Array(Luster::Image)) : {Int64, Int64}
+        if recipe.format.ktx2? && (km = recipe.ktx2_mode)
+          bw = km == Luster::Ktx2Mode::UastcHdr6x6i ? 6_i64 : 4_i64
+          irr_vram = ((recipe.irradiance_width.to_i64 + bw - 1) // bw) * ((recipe.irradiance_height.to_i64 + bw - 1) // bw) * 16_i64
+          rad_vram = rad_mips.sum do |mip|
+            ((mip.width.to_i64 + bw - 1) // bw) * ((mip.height.to_i64 + bw - 1) // bw) * 16_i64
+          end
+          {irr_vram, rad_vram}
+        else
+          irr_vram = recipe.irradiance_width.to_i64 * recipe.irradiance_height.to_i64 * 8_i64
+          rad_vram = (recipe.radiance_width.to_i64 * recipe.radiance_height.to_i64 * 8_i64 * 4_i64) // 3_i64
+          {irr_vram, rad_vram}
+        end
+      end
+
+      private def self.write_hdr_image(
+        path : String,
+        mips : Array(Luster::Image),
+        format : Luster::Format,
+        ktx2_mode : Luster::Ktx2Mode? = nil,
+        ktx2_quality : Int32 = 85,
+      ) : Nil
         if format.ktx2?
-          Luster.atomic_write(path) do |io|
-            Luster.encode_gpu_container(
-              mips,
-              io,
-              format: Luster::Format::KTX2,
-              pixel_format: Luster::GPUPixelFormat::RGBA16F,
-              supercompression: Luster::Codec::KTX2::Supercompression::Zlib
-            )
+          if km = ktx2_mode
+            Luster.atomic_write(path) do |io|
+              Luster::Codec::BasisU.encode_ktx2_hdr(
+                mips.map { |m| [m] },
+                io,
+                mode: km,
+                quality: ktx2_quality,
+                gen_mips: false
+              )
+            end
+          else
+            Luster.atomic_write(path) do |io|
+              Luster.encode_gpu_container(
+                mips,
+                io,
+                format: Luster::Format::KTX2,
+                pixel_format: Luster::GPUPixelFormat::RGBA16F,
+                supercompression: Luster::Codec::KTX2::Supercompression::Zlib
+              )
+            end
           end
         else
           Luster.write(path, mips.first, format: Luster::Format::HDR, atomic: true)

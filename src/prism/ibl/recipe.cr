@@ -20,6 +20,8 @@ module Prism
       getter brdf_size : Int32
       getter brdf_samples : Int32
       getter format : Luster::Format
+      getter ktx2_mode : Luster::Ktx2Mode?
+      getter ktx2_quality : Int32
       getter? emit_brdf_lut : Bool
       getter? emit_gdshaderinc : Bool
       getter? emit_godot_import : Bool
@@ -48,6 +50,8 @@ module Prism
         @brdf_size : Int32 = 128,
         @brdf_samples : Int32 = 64,
         @format : Luster::Format = Luster::Format::HDR,
+        @ktx2_mode : Luster::Ktx2Mode? = nil,
+        @ktx2_quality : Int32 = 85,
         @emit_brdf_lut : Bool = false,
         @emit_gdshaderinc : Bool = true,
         @emit_godot_import : Bool = false,
@@ -63,6 +67,17 @@ module Prism
       )
         unless @format.hdr? || @format.ktx2?
           raise ValidationError.new("IBL recipe '#{@name}' format must be hdr or ktx2 (got #{@format.label})")
+        end
+        if km = @ktx2_mode
+          unless @format.ktx2?
+            raise ValidationError.new("IBL recipe '#{@name}' ktx2_mode '#{km.label}' requires format: ktx2 (got #{@format.label})")
+          end
+          unless km.hdr?
+            raise ValidationError.new("IBL recipe '#{@name}' ktx2_mode must be uastc_hdr_4x4 or uastc_hdr_6x6i (got '#{km.label}')")
+          end
+        end
+        if @ktx2_quality < 1 || @ktx2_quality > 100
+          raise ValidationError.new("IBL recipe '#{@name}' ktx2_quality must be in 1..100 (got #{@ktx2_quality})")
         end
         validate_positive(@source_width, "source_width")
         validate_positive(@source_height, "source_height")
@@ -97,6 +112,8 @@ module Prism
         emit_brdf_lut : Bool = false,
         emit_gdshaderinc : Bool = true,
         emit_godot_import : Bool = false,
+        ktx2_mode : Luster::Ktx2Mode? = nil,
+        ktx2_quality : Int32 = 85,
       ) : Recipe
         key = preset_name.strip.downcase
         defaults = preset_defaults(key)
@@ -104,6 +121,8 @@ module Prism
           name: key,
           preset: key,
           format: format,
+          ktx2_mode: ktx2_mode,
+          ktx2_quality: ktx2_quality,
           emit_brdf_lut: emit_brdf_lut,
           emit_gdshaderinc: emit_gdshaderinc,
           emit_godot_import: emit_godot_import,
@@ -133,6 +152,8 @@ module Prism
         irr_sz = parse_size_pair(root["irradiance_size"]?, {64, 32}, "irradiance_size")
         rad_sz = parse_size_pair(root["radiance_size"]?, {128, 64}, "radiance_size")
         fmt_str = root["format"]?.try(&.as_s?) || "hdr"
+        ktx2_mode = root["ktx2_mode"]?.try(&.as_s?).try { |mode_str| Luster::Ktx2Mode.parse(mode_str) }
+        ktx2_quality = root["ktx2_quality"]?.try(&.as_i?) || 85
 
         new(
           name: name,
@@ -149,6 +170,8 @@ module Prism
           brdf_size: root["brdf_size"]?.try(&.as_i?) || 128,
           brdf_samples: root["brdf_samples"]?.try(&.as_i?) || 64,
           format: Luster::Format.parse(fmt_str),
+          ktx2_mode: ktx2_mode,
+          ktx2_quality: ktx2_quality,
           emit_brdf_lut: bool_opt(root["emit_brdf_lut"]?, false),
           emit_gdshaderinc: bool_opt(root["emit_gdshaderinc"]?, true),
           emit_godot_import: bool_opt(root["emit_godot_import"]?, false),

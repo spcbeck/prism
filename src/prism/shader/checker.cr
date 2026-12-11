@@ -19,6 +19,9 @@ module Prism
       property max_discards : Int32?
       property? warn_discard_on_mobile : Bool
       property? warn_screen_texture_on_mobile : Bool
+      property? warn_depth_texture_on_mobile : Bool
+      property? check_stencil : Bool
+      property? check_hdr_output : Bool
       property? forbid_runtime_baked_branch : Bool
       property? forbid_duplicate_helpers : Bool
       property? strict : Bool
@@ -37,13 +40,20 @@ module Prism
         @max_discards : Int32? = nil,
         @warn_discard_on_mobile : Bool = false,
         @warn_screen_texture_on_mobile : Bool = false,
+        @warn_depth_texture_on_mobile : Bool = false,
+        @check_stencil : Bool = true,
+        @check_hdr_output : Bool = false,
         @forbid_runtime_baked_branch : Bool = false,
         @forbid_duplicate_helpers : Bool = false,
         @strict : Bool = false,
       )
-        if @profile.try(&.downcase) == "mobile"
+        prof = @profile.try(&.downcase)
+        if prof == "mobile"
           @warn_discard_on_mobile = true
           @warn_screen_texture_on_mobile = true
+          @warn_depth_texture_on_mobile = true
+        elsif prof == "hdr"
+          @check_hdr_output = true
         end
       end
     end
@@ -70,6 +80,20 @@ module Prism
     end
 
     module Checker
+      VALID_STENCIL_TOKENS = Set{
+        "read",
+        "write",
+        "write_depth_fail",
+        "compare_never",
+        "compare_less",
+        "compare_equal",
+        "compare_less_or_equal",
+        "compare_greater",
+        "compare_not_equal",
+        "compare_greater_or_equal",
+        "compare_always",
+      }
+
       def self.check_paths(
         paths : Array(String),
         options : CheckOptions = CheckOptions.new,
@@ -84,7 +108,9 @@ module Prism
         options : CheckOptions = CheckOptions.new,
       ) : CheckReport
         issues = [] of Luster::AuditIssue
-        is_mobile = options.profile.try(&.downcase) == "mobile"
+        prof = options.profile.try(&.downcase)
+        is_mobile = prof == "mobile"
+        is_hdr = prof == "hdr"
 
         metrics.each do |m|
           if m.instance_uniforms > options.max_instance_uniforms
@@ -198,6 +224,37 @@ module Prism
             )
           end
 
+          if (options.warn_depth_texture_on_mobile? || is_mobile) && m.uses_depth_texture?
+            issues << Luster::AuditIssue.new(
+              path: m.path,
+              rule: "shader.mobile_depth_texture",
+              severity: Luster::Severity::Warning,
+              message: "Shader samples hint_depth_texture, forcing a tile depth buffer resolve on mobile TBDR GPUs"
+            )
+          end
+
+          if options.check_stencil? && m.uses_stencil?
+            check_stencil_rules(m, issues)
+          end
+
+          if is_mobile && m.uses_stencil? && m.stencil_modes.includes?("write_depth_fail") && (m.discards > 0 || m.uses_depth_test_inverted?)
+            issues << Luster::AuditIssue.new(
+              path: m.path,
+              rule: "shader.mobile_stencil_tbdr",
+              severity: Luster::Severity::Warning,
+              message: "Shader combines stencil_mode write_depth_fail with discard or depth_test_inverted, defeating early-Z/Hi-Z on mobile TBDR GPUs"
+            )
+          end
+
+          if (options.check_hdr_output? || is_hdr) && m.uses_hdr_output_clamp?
+            issues << Luster::AuditIssue.new(
+              path: m.path,
+              rule: "shader.hdr_output_clamp",
+              severity: Luster::Severity::Warning,
+              message: "Shader hard-clamps EMISSION or COLOR to [0.0, 1.0], clipping highlights on Godot 4.7 HDR Output displays"
+            )
+          end
+
           if options.forbid_runtime_baked_branch? && !m.use_baked_flags.empty?
             issues << Luster::AuditIssue.new(
               path: m.path,
@@ -224,6 +281,38 @@ module Prism
           metrics: metrics,
           issues: issues
         )
+      end
+
+      private def self.check_stencil_rules(m : ShaderMetrics, issues : Array(Luster::AuditIssue)) : Nil
+        if m.shader_type != "spatial"
+          issues << Luster::AuditIssue.new(
+            path: m.path,
+            rule: "shader.stencil_invalid_shader_type",
+            severity: Luster::Severity::Error,
+            message: "stencil_mode is only supported on spatial shaders in Godot 4.5+ (got shader_type #{m.shader_type})"
+          )
+        end
+
+        m.stencil_modes.each do |token|
+          if token.matches?(/\A-?\d+\z/)
+            ref = token.to_i32?
+            if ref.nil? || ref < 0 || ref > 255
+              issues << Luster::AuditIssue.new(
+                path: m.path,
+                rule: "shader.stencil_reference_range",
+                severity: Luster::Severity::Error,
+                message: "stencil_mode reference value '#{token}' is outside valid range 0..255"
+              )
+            end
+          elsif !VALID_STENCIL_TOKENS.includes?(token)
+            issues << Luster::AuditIssue.new(
+              path: m.path,
+              rule: "shader.stencil_invalid_token",
+              severity: Luster::Severity::Error,
+              message: "Unknown stencil_mode token '#{token}'"
+            )
+          end
+        end
       end
 
       private def self.add_duplicate_helper_issues(

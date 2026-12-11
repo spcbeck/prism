@@ -282,10 +282,11 @@ module Prism
           end
         end
 
+        is_stbn = preset == "stbn"
         emit_import = bool_opt(h["emit_godot_import"]? || defaults.try(&.["emit_godot_import"]?), false)
-        vram_compress = bool_opt(h["vram_compress"]? || defaults.try(&.["vram_compress"]?), true)
+        vram_compress = bool_opt(h["vram_compress"]? || defaults.try(&.["vram_compress"]?), !is_stbn)
         normal_map = bool_opt(h["normal_map"]? || defaults.try(&.["normal_map"]?), false)
-        mipmaps : Bool? = nil
+        mipmaps : Bool? = is_stbn ? false : nil
         if mnode = (h["mipmaps"]? || defaults.try(&.["mipmaps"]?))
           mipmaps = mnode.as_bool?
         end

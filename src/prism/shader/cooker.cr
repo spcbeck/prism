@@ -158,8 +158,8 @@ module Prism
           elsif out.matches?(/^(\s*const\s+(?:int|uint|float|bool)\s+#{esc}\s*=\s*)[^;]+(;)/m)
             out = out.gsub(/^(\s*const\s+(?:int|uint|float|bool)\s+#{esc}\s*=\s*)[^;]+(;)/m, "\\1#{val}\\2")
           else
-            # Inject #define right after shader_type/render_mode header if present, else at top
-            if m = out.match(/\A((?:\s*(?:shader_type|render_mode)\s+[^\n]+\n)+)/)
+            # Inject #define right after shader_type/render_mode/stencil_mode header if present, else at top
+            if m = out.match(/\A((?:\s*(?:shader_type|render_mode|stencil_mode)\s+[^\n]+\n)+)/)
               out = "#{m[1]}#define #{key} #{val}\n#{out[m[1].size..]}"
             else
               out = "#define #{key} #{val}\n#{out}"

@@ -10,6 +10,7 @@ module Prism
       getter lines : Int32
       getter bytes : Int64
       getter render_modes : Array(String)
+      getter stencil_modes : Array(String)
       getter uniforms : Int32
       getter instance_uniforms : Int32
       getter uniform_names : Array(String)
@@ -22,6 +23,9 @@ module Prism
       getter discards : Int32
       getter? uses_depth_texture : Bool
       getter? uses_screen_texture : Bool
+      getter? uses_stencil : Bool
+      getter? uses_depth_test_inverted : Bool
+      getter? uses_hdr_output_clamp : Bool
       getter use_baked_flags : Array(String)
       getter helper_functions : Array(String)
       getter helper_fingerprints : Hash(String, String)
@@ -32,6 +36,7 @@ module Prism
         @lines : Int32,
         @bytes : Int64,
         @render_modes : Array(String) = [] of String,
+        @stencil_modes : Array(String) = [] of String,
         @uniforms : Int32 = 0,
         @instance_uniforms : Int32 = 0,
         @uniform_names : Array(String) = [] of String,
@@ -44,6 +49,9 @@ module Prism
         @discards : Int32 = 0,
         @uses_depth_texture : Bool = false,
         @uses_screen_texture : Bool = false,
+        @uses_stencil : Bool = false,
+        @uses_depth_test_inverted : Bool = false,
+        @uses_hdr_output_clamp : Bool = false,
         @use_baked_flags : Array(String) = [] of String,
         @helper_functions : Array(String) = [] of String,
         @helper_fingerprints : Hash(String, String) = {} of String => String,

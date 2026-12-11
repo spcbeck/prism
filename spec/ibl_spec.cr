@@ -98,4 +98,58 @@ describe Prism::IBL::Baker do
       ktx_info.mip_levels.should eq(Prism::IBL::Baker::RADIANCE_MIP_LEVELS)
     end
   end
+
+  it "parses ktx2_mode / ktx2_quality and encodes UASTC HDR KTX2 IBL maps via BasisU hook" do
+    with_temp_dir do |dir|
+      bad_yml = File.join(dir, "bad.ibl.yml")
+      File.write(bad_yml, <<-YAML)
+        name: bad_mode
+        format: ktx2
+        ktx2_mode: xuastc_6x6
+        YAML
+      expect_raises(Prism::ValidationError) do
+        Prism::IBL::Recipe.load_file(bad_yml)
+      end
+
+      good_yml = File.join(dir, "hdr_ktx.ibl.yml")
+      File.write(good_yml, <<-YAML)
+        name: hdr_ktx_test
+        preset: deep_space
+        source_size: [32, 16]
+        irradiance_size: [16, 8]
+        radiance_size: [32, 16]
+        radiance_samples: 8
+        format: ktx2
+        ktx2_mode: uastc_hdr_6x6i
+        ktx2_quality: 77
+        emit_brdf_lut: false
+        emit_gdshaderinc: false
+        YAML
+
+      recipe = Prism::IBL::Recipe.load_file(good_yml)
+      recipe.ktx2_mode.should eq(Luster::Ktx2Mode::UastcHdr6x6i)
+      recipe.ktx2_quality.should eq(77)
+
+      prev_hdr = Luster::Codec::BasisU.in_process_hdr_encoder
+      calls = 0
+      begin
+        Luster::Codec::BasisU.in_process_hdr_encoder = ->(mips : Array(Array(Luster::Image)), mode : Luster::Ktx2Mode, quality : Int32, _gen_mips : Bool) do
+          calls += 1
+          mode.should eq(Luster::Ktx2Mode::UastcHdr6x6i)
+          quality.should eq(77)
+          io = IO::Memory.new
+          Luster::Codec::KTX2.encode(mips, io, Luster::GPUPixelFormat::RGBA16F)
+          io.to_slice
+        end
+
+        res = Prism.bake_ibl(recipe, output_dir: dir, jobs: 2)
+        calls.should eq(2)
+        File.file?(res.irradiance_path).should be_true
+        File.file?(res.radiance_path).should be_true
+        res.total_vram_bytes.should be > 0
+      ensure
+        Luster::Codec::BasisU.in_process_hdr_encoder = prev_hdr
+      end
+    end
+  end
 end
