@@ -57,6 +57,21 @@ prism check shaders/ --target godot4 --profile mobile --forbid-baked-branch --fo
 prism inspect shaders/ --json
 ```
 
+## Benchmarks & Ecosystem Comparison
+
+Measured on macOS (`Darwin 25.6.0 arm64`, Apple M5 10 cores, median of 5 timed runs after 1 warmup) against headless `Godot 4.8` (`FastNoiseLite`), `glslangValidator` 16.7.0 (Khronos C++), and `Python 3.13 + NumPy 2.5.5`:
+
+| Workload | `prism` | Competitor Baseline(s) | Result |
+| :--- | ---: | :--- | :--- |
+| **2D Noise Bake** (`512×512` RGBA8 PNG) | **50.5 ms** (`-j 10`, `10.0 MB` RSS) | `Python + NumPy`: 144.1 ms (`75.8 MB`) · `Godot 4.8` headless: 334.1 ms (`362.7 MB`) | **2.9×** faster than NumPy, **6.6×** faster than Godot (**36.3× lower RSS**) |
+| **3D Volume Noise** (`64³` → `512²` slice-sheet PNG) | **41.2 ms** (`-j 10`, `9.9 MB` RSS) | `Python + NumPy`: 105.6 ms (`79.8 MB`) · `Godot 4.8` headless: 330.3 ms (`362.9 MB`) | **2.6×** faster than NumPy, **8.0×** faster than Godot |
+| **Physical Atmosphere LUTs** (`earthlike`: `256×64` + `32²` 32-dir `.hdr`) | **17.1 ms** (`6.0 MB` RSS) | `Python + NumPy` raymarch + `.hdr`: 70.0 ms (`33.2 MB`) | **4.1× faster**, **5.5× lower RSS** |
+| **Sky IBL + BRDF LUT** (`deep_space` L2 SH + GGX + BRDF) | **24.6 ms** (`7.1 MB` RSS) | `Python + NumPy`: 55.4 ms (`33.7 MB`) | **2.3× faster**, **4.7× lower RSS** |
+| **3D Color LUT** (`32³` strip PNG) | **7.2 ms** (`6.5 MB` RSS) | `Python + NumPy`: 43.0 ms (`33.2 MB`) | **6.0× faster**, **5.1× lower RSS** |
+| **Shader Cook + Audit** (`40` shaders, `2,110` `.gdshader` lines + `3` `.gdshaderinc`) | **25.3 ms** cook (**71.8 KB** out)<br>**16.5 ms** `prism check` | `Python regex prep` (no strip): 21.3 ms (**142.7 KB** out) · `glslangValidator` batch (`40` `.frag`): 99.0 ms | **2.0× smaller cooked shaders** via dead-branch/helper stripping; **6.0× faster** check than `glslangValidator` |
+
+See [`benchmarks/README.md`](benchmarks/README.md) for the cross-ecosystem feature matrix, full P1–P6 tables, fairness disclosures, and reproduction steps.
+
 ## Documentation
 
 - [MVP Benchmark & Specification](docs/mvp-spec.md)
