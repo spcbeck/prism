@@ -172,11 +172,15 @@ module Prism
                 params = m[3]
                 unless KEYWORDS.includes?(ret_type) || KEYWORDS.includes?(fn_name)
                   if close_brace = find_matching_delimiter(clean_src, i, '{', '}')
+                    fn_start = stmt_start
+                    while fn_start < i && clean_src[fn_start].ascii_whitespace?
+                      fn_start += 1
+                    end
                     defs << FunctionDef.new(
                       name: fn_name,
                       return_type: ret_type,
                       params: params,
-                      start_idx: stmt_start,
+                      start_idx: fn_start,
                       end_idx: close_brace + 1,
                       body_start: i,
                       body_end: close_brace

@@ -61,6 +61,7 @@ module Prism
         end
 
         uniform_names = [] of String
+        global_uniform_names = [] of String
         instance_uniforms = 0
         total_uniforms = 0
         samplers = 0
@@ -73,6 +74,9 @@ module Prism
           uname = m[3]
           total_uniforms += 1
           instance_uniforms += 1 if qualifier == "instance"
+          if qualifier == "global"
+            global_uniform_names << uname unless global_uniform_names.includes?(uname)
+          end
           uniform_names << uname
           if utype.starts_with?("sampler")
             samplers += 1
@@ -115,6 +119,7 @@ module Prism
           uniforms: total_uniforms,
           instance_uniforms: instance_uniforms,
           uniform_names: uniform_names,
+          global_uniform_names: global_uniform_names,
           samplers: samplers,
           sampler3d_count: sampler3d_count,
           varyings: varyings,

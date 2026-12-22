@@ -4,6 +4,8 @@ require "../parallel"
 require "../math/noise"
 require "../bake/godot_import"
 require "../bake/presets"
+require "./mesh_loader"
+require "./voxelizer"
 require "./recipe"
 
 module Prism
@@ -21,6 +23,8 @@ module Prism
       getter total_disk_bytes : Int64
       getter bc7_vram_bytes : Int64
       getter astc_vram_bytes : Int64
+      getter bounds_min : Array(Float64)?
+      getter bounds_max : Array(Float64)?
       getter elapsed_ms : Float64
 
       def initialize(
@@ -35,6 +39,8 @@ module Prism
         @bc7_vram_bytes : Int64,
         @astc_vram_bytes : Int64,
         @elapsed_ms : Float64,
+        @bounds_min : Array(Float64)? = nil,
+        @bounds_max : Array(Float64)? = nil,
       )
       end
     end
@@ -57,7 +63,7 @@ module Prism
       ) : VolumeResult
         started = Time.instant
 
-        density_grid = build_density_grid(recipe, jobs: jobs, res_root: res_root, source_root: source_root)
+        density_grid, bounds_min, bounds_max = build_density_grid(recipe, jobs: jobs, res_root: res_root, source_root: source_root)
         ao_dirs = fibonacci_sphere(recipe.ao_rays)
         ocols, orows = recipe.resolved_output_layout
 
@@ -116,7 +122,7 @@ module Prism
         if recipe.emit_gdshaderinc?
           target_inc = include_dir || output_dir
           p = File.expand_path(recipe.include_filename, target_inc)
-          Luster.atomic_write(p) { |io| io.print(generate_gdshaderinc(recipe)) }
+          Luster.atomic_write(p) { |io| io.print(generate_gdshaderinc(recipe, bounds_min, bounds_max)) }
           inc_path = p
         end
 
@@ -148,7 +154,9 @@ module Prism
           total_disk_bytes: total_disk,
           bc7_vram_bytes: bc7_vram,
           astc_vram_bytes: astc_vram,
-          elapsed_ms: elapsed_ms
+          elapsed_ms: elapsed_ms,
+          bounds_min: bounds_min,
+          bounds_max: bounds_max
         )
       end
 
@@ -201,6 +209,57 @@ module Prism
         NoiseMath.mix(nxy0, nxy1, tz)
       end
 
+      def self.sample_density_clamped(
+        grid : Slice(Float32),
+        sw : Int32,
+        sh : Int32,
+        sd : Int32,
+        u : Float64,
+        v : Float64,
+        w : Float64,
+      ) : Float64
+        return 0.0 if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 || w < 0.0 || w > 1.0
+
+        fu = u * sw.to_f64 - 0.5
+        fv = v * sh.to_f64 - 0.5
+        fw = w * sd.to_f64 - 0.5
+
+        x0 = fu.floor.to_i32
+        y0 = fv.floor.to_i32
+        z0 = fw.floor.to_i32
+
+        tx = fu - x0.to_f64
+        ty = fv - y0.to_f64
+        tz = fw - z0.to_f64
+
+        ix0 = x0.clamp(0, sw - 1)
+        ix1 = (x0 + 1).clamp(0, sw - 1)
+        iy0 = y0.clamp(0, sh - 1)
+        iy1 = (y0 + 1).clamp(0, sh - 1)
+        iz0 = z0.clamp(0, sd - 1)
+        iz1 = (z0 + 1).clamp(0, sd - 1)
+
+        stride_y = sw
+        stride_z = sw * sh
+
+        c000 = grid[iz0 * stride_z + iy0 * stride_y + ix0].to_f64
+        c100 = grid[iz0 * stride_z + iy0 * stride_y + ix1].to_f64
+        c010 = grid[iz0 * stride_z + iy1 * stride_y + ix0].to_f64
+        c110 = grid[iz0 * stride_z + iy1 * stride_y + ix1].to_f64
+        c001 = grid[iz1 * stride_z + iy0 * stride_y + ix0].to_f64
+        c101 = grid[iz1 * stride_z + iy0 * stride_y + ix1].to_f64
+        c011 = grid[iz1 * stride_z + iy1 * stride_y + ix0].to_f64
+        c111 = grid[iz1 * stride_z + iy1 * stride_y + ix1].to_f64
+
+        nx00 = NoiseMath.mix(c000, c100, tx)
+        nx10 = NoiseMath.mix(c010, c110, tx)
+        nx01 = NoiseMath.mix(c001, c101, tx)
+        nx11 = NoiseMath.mix(c011, c111, tx)
+        nxy0 = NoiseMath.mix(nx00, nx10, ty)
+        nxy1 = NoiseMath.mix(nx01, nx11, ty)
+        NoiseMath.mix(nxy0, nxy1, tz)
+      end
+
       def self.march_optical_depth(
         grid : Slice(Float32),
         sw : Int32,
@@ -214,12 +273,22 @@ module Prism
         dz : Float64,
         steps : Int32,
         distance : Float64,
+        periodic : Bool = true,
+        start_bias : Float64 = 0.0,
       ) : Float64
         ds = distance / steps.to_f64
         tau = 0.0
         steps.times do |s|
-          t = (s.to_f64 + 0.5) * ds
-          tau += sample_density_periodic(grid, sw, sh, sd, u + dx * t, v + dy * t, w + dz * t) * ds
+          t = start_bias + (s.to_f64 + 0.5) * ds
+          su = u + dx * t
+          sv = v + dy * t
+          sw_c = w + dz * t
+          dens = if periodic
+                   sample_density_periodic(grid, sw, sh, sd, su, sv, sw_c)
+                 else
+                   sample_density_clamped(grid, sw, sh, sd, su, sv, sw_c)
+                 end
+          tau += dens * ds
         end
         tau
       end
@@ -238,8 +307,10 @@ module Prism
         steps : Int32,
         distance : Float64,
         sigma_t : Float64,
+        periodic : Bool = true,
+        start_bias : Float64 = 0.0,
       ) : Float64
-        ::Math.exp(-sigma_t * march_optical_depth(grid, sw, sh, sd, u, v, w, dx, dy, dz, steps, distance))
+        ::Math.exp(-sigma_t * march_optical_depth(grid, sw, sh, sd, u, v, w, dx, dy, dz, steps, distance, periodic: periodic, start_bias: start_bias))
       end
 
       private def self.build_density_grid(
@@ -247,15 +318,32 @@ module Prism
         jobs : Int32,
         res_root : String?,
         source_root : String?,
-      ) : Slice(Float32)
+      ) : {Slice(Float32), Array(Float64)?, Array(Float64)?}
         sw = recipe.source_width
         sh = recipe.source_height
         sd = recipe.source_depth
+        bounds_min : Array(Float64)? = nil
+        bounds_max : Array(Float64)? = nil
+
+        if mesh_src = recipe.source_mesh
+          mesh_path = resolve_source_path(mesh_src, res_root, source_root, "Source mesh")
+          loaded = MeshLoader.load(mesh_path, exclude_materials: recipe.exclude_materials)
+          grid, pmin, pmax = Voxelizer.voxelize(
+            loaded,
+            sw,
+            sh,
+            sd,
+            padding: recipe.voxel_padding,
+            shell_thickness: recipe.shell_thickness
+          )
+          return {grid, pmin.to_a, pmax.to_a}
+        end
+
         grid = Slice(Float32).new(sw * sh * sd, 0.0_f32)
         stride_z = sw * sh
 
         if src = recipe.source_volume
-          path = resolve_source_volume_path(src, res_root, source_root)
+          path = resolve_source_path(src, res_root, source_root, "Source volume image")
           img = Luster.read(path, color_space: Luster::ColorSpace::Linear)
           cols, rows = recipe.resolved_source_layout
           req_w = sw * cols
@@ -305,10 +393,10 @@ module Prism
             end
           end
         else
-          raise BakeError.new("Volume recipe '#{recipe.name}' has neither 'source_volume' nor 'preset'")
+          raise BakeError.new("Volume recipe '#{recipe.name}' has none of 'source_volume', 'preset', or 'source_mesh'")
         end
 
-        grid
+        {grid, bounds_min, bounds_max}
       end
 
       private def self.compute_voxel_density(
@@ -325,7 +413,7 @@ module Prism
         NoiseMath.smoothstep(recipe.density_threshold, recipe.density_threshold + 0.50, raw).to_f32
       end
 
-      private def self.resolve_source_volume_path(src : String, res_root : String?, source_root : String?) : String
+      private def self.resolve_source_path(src : String, res_root : String?, source_root : String?, label : String) : String
         return src if Path[src].absolute? && File.file?(src)
         candidates = [] of String
         candidates << File.expand_path(src, res_root) if res_root
@@ -334,7 +422,7 @@ module Prism
         candidates.each do |cand|
           return cand if File.file?(cand)
         end
-        raise BakeError.new("Source volume image not found: '#{src}' (searched: #{candidates.join(", ")})")
+        raise BakeError.new("#{label} not found: '#{src}' (searched: #{candidates.join(", ")})")
       end
 
       private def self.fibonacci_sphere(count : Int32) : Array({Float64, Float64, Float64})
@@ -372,6 +460,8 @@ module Prism
         inv_od = 1.0 / od.to_f64
         inv_ao_n = 1.0 / ao_dirs.size.to_f64
         ms_sigma = recipe.sigma_t * recipe.multiscatter_sigma_scale
+        periodic = recipe.wrap_mode == "periodic"
+        start_bias = recipe.source_mesh ? (recipe.ray_bias_voxels / Math.min(sw, Math.min(sh, sd)).to_f64) : 0.0
 
         Parallel.each_index(od, jobs: jobs) do |out_z|
           w = (out_z.to_f64 + 0.5) * inv_od
@@ -386,13 +476,13 @@ module Prism
             ow.times do |out_x|
               u = (out_x.to_f64 + 0.5) * inv_ow
 
-              tau_xp = march_optical_depth(grid, sw, sh, sd, u, v, w, 1.0, 0.0, 0.0, recipe.march_steps, recipe.march_distance)
-              tau_yp = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, 1.0, 0.0, recipe.march_steps, recipe.march_distance)
-              tau_zp = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, 0.0, 1.0, recipe.march_steps, recipe.march_distance)
+              tau_xp = march_optical_depth(grid, sw, sh, sd, u, v, w, 1.0, 0.0, 0.0, recipe.march_steps, recipe.march_distance, periodic: periodic, start_bias: start_bias)
+              tau_yp = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, 1.0, 0.0, recipe.march_steps, recipe.march_distance, periodic: periodic, start_bias: start_bias)
+              tau_zp = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, 0.0, 1.0, recipe.march_steps, recipe.march_distance, periodic: periodic, start_bias: start_bias)
 
-              tau_xn = march_optical_depth(grid, sw, sh, sd, u, v, w, -1.0, 0.0, 0.0, recipe.march_steps, recipe.march_distance)
-              tau_yn = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, -1.0, 0.0, recipe.march_steps, recipe.march_distance)
-              tau_zn = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, 0.0, -1.0, recipe.march_steps, recipe.march_distance)
+              tau_xn = march_optical_depth(grid, sw, sh, sd, u, v, w, -1.0, 0.0, 0.0, recipe.march_steps, recipe.march_distance, periodic: periodic, start_bias: start_bias)
+              tau_yn = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, -1.0, 0.0, recipe.march_steps, recipe.march_distance, periodic: periodic, start_bias: start_bias)
+              tau_zn = march_optical_depth(grid, sw, sh, sd, u, v, w, 0.0, 0.0, -1.0, recipe.march_steps, recipe.march_distance, periodic: periodic, start_bias: start_bias)
 
               txp = ::Math.exp(-recipe.sigma_t * tau_xp)
               typ = ::Math.exp(-recipe.sigma_t * tau_yp)
@@ -403,7 +493,7 @@ module Prism
 
               ao_sum = 0.0
               ao_dirs.each do |dx, dy, dz|
-                ao_sum += march_transmittance(grid, sw, sh, sd, u, v, w, dx, dy, dz, recipe.ao_steps, recipe.ao_distance, recipe.sigma_t)
+                ao_sum += march_transmittance(grid, sw, sh, sd, u, v, w, dx, dy, dz, recipe.ao_steps, recipe.ao_distance, recipe.sigma_t, periodic: periodic, start_bias: start_bias)
               end
               ao = NoiseMath.clamp01(ao_sum * inv_ao_n)
 
@@ -455,6 +545,8 @@ module Prism
         inv_oh = 1.0 / oh.to_f64
         inv_od = 1.0 / od.to_f64
         inv_ao_n = 1.0 / ao_dirs.size.to_f64
+        periodic = recipe.wrap_mode == "periodic"
+        start_bias = recipe.source_mesh ? (recipe.ray_bias_voxels / Math.min(sw, Math.min(sh, sd)).to_f64) : 0.0
 
         Parallel.each_index(od, jobs: jobs) do |out_z|
           w = (out_z.to_f64 + 0.5) * inv_od
@@ -474,7 +566,7 @@ module Prism
               by = 0.0
               bz = 0.0
               ao_dirs.each do |dx, dy, dz|
-                t = march_transmittance(grid, sw, sh, sd, u, v, w, dx, dy, dz, recipe.ao_steps, recipe.ao_distance, recipe.sigma_t)
+                t = march_transmittance(grid, sw, sh, sd, u, v, w, dx, dy, dz, recipe.ao_steps, recipe.ao_distance, recipe.sigma_t, periodic: periodic, start_bias: start_bias)
                 ao_sum += t
                 bx += dx * t
                 by += dy * t
@@ -561,7 +653,11 @@ module Prism
         end
       end
 
-      private def self.generate_gdshaderinc(recipe : Recipe) : String
+      private def self.generate_gdshaderinc(
+        recipe : Recipe,
+        bounds_min : Array(Float64)? = nil,
+        bounds_max : Array(Float64)? = nil,
+      ) : String
         lw, lh = recipe.scatter_lut_size
         String.build do |io|
           io << "// Generated by prism #{Prism::VERSION} (#{recipe.name})\n"
@@ -569,6 +665,17 @@ module Prism
           io << "const float PRISM_VOL_PHASE_SCALE = #{PHASE_SCALE};\n"
           io << "const float PRISM_VOL_POWDER_SCALE = #{POWDER_SCALE};\n"
           io << "const float PRISM_VOL_SCATTER_TAU_MAX = #{SCATTER_TAU_MAX};\n\n"
+
+          if (bmin = bounds_min) && (bmax = bounds_max)
+            io << "const vec3 PRISM_VOL_BOUNDS_MIN = vec3(#{bmin[0].round(6)}, #{bmin[1].round(6)}, #{bmin[2].round(6)});\n"
+            io << "const vec3 PRISM_VOL_BOUNDS_MAX = vec3(#{bmax[0].round(6)}, #{bmax[1].round(6)}, #{bmax[2].round(6)});\n\n"
+            io << <<-GLSL
+              vec3 prism_vol_world_to_uvw(vec3 local_pos) {
+              \treturn clamp((local_pos - PRISM_VOL_BOUNDS_MIN) / max(PRISM_VOL_BOUNDS_MAX - PRISM_VOL_BOUNDS_MIN, vec3(1e-5)), vec3(0.0), vec3(1.0));
+              }
+
+              GLSL
+          end
 
           if recipe.mode == "six_axis"
             io << <<-GLSL

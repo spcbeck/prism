@@ -1,0 +1,249 @@
+name: Update Luster
+
+on:
+  schedule:
+    - cron: "0 8 * * *"
+  repository_dispatch:
+    types: [luster-released]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional explicit luster version to set (e.g. 0.12.0)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-luster
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync Luster
+    runs-on: ubuntu-latest
+    env:
+      BRANCH: chore/bump-luster
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: crystal-lang/install-crystal@v1
+
+      - name: Sync luster constraint in shard.yml
+        id: sync
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          DISPATCH_VERSION: ${{ github.event.client_payload.version }}
+          REPO_NAME: prism
+        run: |
+          crystal eval '
+            require "process"
+            require "semantic_version"
+            require "yaml"
+
+            def parse_semver(raw : String) : SemanticVersion
+              cleaned = raw.strip.sub(/^[~><=^!\s]+/, "").sub(/^v/, "")
+              core = cleaned.split(/[-+]/, 2)[0]
+              parts = core.split(".")
+              if parts.size == 1 && !core.empty?
+                cleaned = "#{core}.0.0"
+              elsif parts.size == 2
+                cleaned = "#{core}.0"
+              end
+              SemanticVersion.parse(cleaned)
+            end
+
+            def satisfies_pessimistic?(version : SemanticVersion, constraint : String) : Bool
+              clauses = constraint.split(",").map(&.strip).reject(&.empty?)
+              return true if clauses.empty?
+
+              clauses.all? do |clause|
+                if clause.starts_with?("~>")
+                  raw_target = clause[2..].strip.sub(/^v/, "")
+                  segments = raw_target.split(".").size
+                  lower = parse_semver(raw_target)
+                  upper = if segments >= 3
+                            SemanticVersion.new(lower.major, lower.minor + 1, 0)
+                          else
+                            SemanticVersion.new(lower.major + 1, 0, 0)
+                          end
+                  version >= lower && version < upper
+                elsif clause.starts_with?(">=")
+                  version >= parse_semver(clause[2..])
+                elsif clause.starts_with?("<=")
+                  version <= parse_semver(clause[2..])
+                elsif clause.starts_with?("!=")
+                  version != parse_semver(clause[2..])
+                elsif clause.starts_with?("==")
+                  version == parse_semver(clause[2..])
+                elsif clause.starts_with?(">")
+                  version > parse_semver(clause[1..])
+                elsif clause.starts_with?("<")
+                  version < parse_semver(clause[1..])
+                elsif clause.starts_with?("=")
+                  version == parse_semver(clause[1..])
+                else
+                  version == parse_semver(clause)
+                end
+              end
+            end
+
+            content = File.read("shard.yml")
+            doc = YAML.parse(content)
+            constraint = doc["dependencies"]["luster"]["version"].as_s
+            current = parse_semver(constraint)
+
+            explicit = (ENV["INPUT_VERSION"]? || "").strip
+            explicit = (ENV["DISPATCH_VERSION"]? || "").strip if explicit.empty?
+
+            latest = if !explicit.empty?
+                       parse_semver(explicit)
+                     else
+                       stdout = IO::Memory.new
+                       stderr = IO::Memory.new
+                       status = Process.run(
+                         "git",
+                         ["ls-remote", "--tags", "--refs", "https://github.com/spcbeck/luster.git"],
+                         output: stdout,
+                         error: stderr
+                       )
+                       abort "Error querying luster tags: #{stderr.to_s.strip}" unless status.success?
+
+                       versions = [] of SemanticVersion
+                       stdout.to_s.each_line do |line|
+                         parts = line.split('\''\t'\'')
+                         next unless parts.size == 2
+                         ref = parts[1].strip
+                         next unless ref.starts_with?("refs/tags/")
+                         tag = ref.lchop("refs/tags/")
+                         ver_str = tag.starts_with?("v") ? tag[1..] : tag
+                         sv = SemanticVersion.parse?(ver_str)
+                         next unless sv && sv.prerelease.identifiers.empty?
+                         versions << sv
+                       end
+                       versions.max? || abort "Error: no stable SemVer tags found for spcbeck/luster"
+                     end
+
+            needs_update = latest > current && (!explicit.empty? || !satisfies_pessimistic?(latest, constraint))
+
+            if needs_update
+              in_deps = false
+              in_luster = false
+              dep_indent : Int32? = nil
+              replaced = false
+
+              updated_lines = content.lines(chomp: false).map do |line|
+                stripped = line.lstrip
+                indent = line.size - stripped.size
+                if !stripped.empty? && !stripped.starts_with?("#")
+                  if indent == 0
+                    in_deps = stripped.starts_with?("dependencies:")
+                    in_luster = false
+                    dep_indent = nil
+                  elsif in_deps
+                    if dep_indent.nil? || indent <= dep_indent
+                      if match = stripped.match(/^([A-Za-z0-9_-]+):\s*(?:#.*)?$/)
+                        in_luster = (match[1] == "luster")
+                        dep_indent = indent
+                      else
+                        in_luster = false
+                      end
+                    elsif in_luster && stripped.starts_with?("version:")
+                      new_line = line.sub(/^(\s*version:\s*["'\'']?~>\s*)[^\s"'\'']+(["'\'']?)/) do |_, m|
+                        "#{m[1]}#{latest}#{m[2]}"
+                      end
+                      replaced ||= (new_line != line)
+                      line = new_line
+                    end
+                  end
+                end
+                line
+              end
+
+              abort "Error: failed to update luster version line in shard.yml" unless replaced
+              File.write("shard.yml", updated_lines.join)
+              puts "luster: #{current} -> #{latest} (updated)"
+            else
+              puts "luster: #{current} -> #{latest} (constraint #{constraint} already satisfied)"
+            end
+
+            if output_path = ENV["GITHUB_OUTPUT"]?
+              File.open(output_path, "a") do |io|
+                io.puts "changed=#{needs_update}"
+                if needs_update
+                  repo_name = ENV["REPO_NAME"]? || "this repo"
+                  io.puts "pr_title=chore(deps): bump luster #{latest}"
+                  io.puts "pr_body<<EOF"
+                  io.puts "Automated update of `luster` constraint in `shard.yml`."
+                  io.puts ""
+                  io.puts "| Shard | Previous | Latest | Repo |"
+                  io.puts "| :--- | :--- | :--- | :--- |"
+                  io.puts "| `luster` | `#{current}` | `#{latest}` | [spcbeck/luster](https://github.com/spcbeck/luster) |"
+                  io.puts ""
+                  io.puts "After merging, tag a new release of `#{repo_name}` so `geode` can pull in `luster #{latest}`."
+                  io.puts "EOF"
+                else
+                  io.puts "pr_title="
+                end
+              end
+            end
+          '
+
+      - name: Check if bump PR already has identical shard.yml
+        id: pr_state
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // ""')
+          echo "existing_pr=$EXISTING_PR" >> "$GITHUB_OUTPUT"
+
+          SKIP="false"
+          if [ -n "$EXISTING_PR" ] && git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            git fetch origin "$BRANCH" --depth=1
+            if git show "origin/${BRANCH}:shard.yml" | cmp -s - shard.yml; then
+              SKIP="true"
+              echo "Open PR #${EXISTING_PR} already matches shard.yml; skipping rebuild and push."
+            fi
+          fi
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+
+      - name: Install shards and verify build & specs
+        if: steps.sync.outputs.changed == 'true' && steps.pr_state.outputs.skip != 'true'
+        run: |
+          shards install
+          shards build --no-debug
+          crystal spec
+
+      - name: Commit and push bump branch
+        if: steps.sync.outputs.changed == 'true' && steps.pr_state.outputs.skip != 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add shard.yml
+          git commit -m "${{ steps.sync.outputs.pr_title }}"
+          git push --force origin "$BRANCH"
+
+      - name: Create or update pull request
+        if: steps.sync.outputs.changed == 'true' && steps.pr_state.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_TITLE: ${{ steps.sync.outputs.pr_title }}
+          PR_BODY: ${{ steps.sync.outputs.pr_body }}
+          EXISTING_PR: ${{ steps.pr_state.outputs.existing_pr }}
+        run: |
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --title "$PR_TITLE" --body "$PR_BODY"
+          else
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "$PR_TITLE" \
+              --body "$PR_BODY"
+          fi

@@ -481,7 +481,11 @@ module Prism
           dead.reverse_each do |func|
             removed << func.name
             cut_start = func.start_idx
-            cut_end = consume_trailing_newline(text, func.end_idx)
+            while cut_start > 0 && (text[cut_start - 1] == ' ' || text[cut_start - 1] == '\t')
+              cut_start -= 1
+            end
+            at_line_start = cut_start == 0 || text[cut_start - 1] == '\n'
+            cut_end = at_line_start ? consume_trailing_newline(text, func.end_idx) : func.end_idx
             text = text[0...cut_start] + text[cut_end..]
           end
         end

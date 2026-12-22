@@ -9,6 +9,7 @@ describe Prism::Shader::Analyzer do
       uniform sampler2D depth_tex : hint_depth_texture;
       uniform sampler3D vol_tex;
       uniform bool use_baked_vol_tex = false;
+      global uniform vec3 world_origin_offset;
       instance uniform vec3 tint_color = vec3(1.0);
       instance uniform float density = 0.5;
       varying vec3 v_pos;
@@ -39,8 +40,11 @@ describe Prism::Shader::Analyzer do
     m = Prism::Shader::Analyzer.analyze_source(src, "test.gdshader")
     m.shader_type.should eq("spatial")
     m.render_modes.should eq(["unshaded", "blend_mix"])
-    m.uniforms.should eq(5)
+    m.uniforms.should eq(6)
     m.instance_uniforms.should eq(2)
+    m.uniform_names.should contain("world_origin_offset")
+    m.uniform_names.should contain("use_baked_vol_tex")
+    m.global_uniform_names.should eq(["world_origin_offset"])
     m.samplers.should eq(2)
     m.sampler3d_count.should eq(1)
     m.varyings.should eq(1)

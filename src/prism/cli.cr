@@ -273,6 +273,9 @@ module Prism
       no_include = false
       no_lut = false
       preset_opt : String? = nil
+      mesh_opt : String? = nil
+      exclude_materials = [] of String
+      padding_opt : Float64? = nil
       mode_opt : String? = nil
       size_opt : String? = nil
       format_opt : String? = nil
@@ -285,6 +288,9 @@ module Prism
         p.banner = "Usage: prism vol [RECIPE_OR_PRESET] [-o OUT_DIR] [options]"
         p.on("-o DIR", "--out DIR", "Output volume directory (default ./out)") { |v| out_dir = v }
         p.on("--preset NAME", "Source 3D preset (e.g., nebula_volume)") { |v| preset_opt = v }
+        p.on("--mesh PATH", "Source uncompressed .glb/.gltf mesh to voxelize for crevice occlusion") { |v| mesh_opt = v }
+        p.on("--exclude-material GLOB", "Exclude matching mesh material names during voxelization (repeatable)") { |v| exclude_materials << v }
+        p.on("--padding F", "Relative AABB padding fraction for mesh voxelization (default 0.05)") { |v| padding_opt = v.to_f64 }
         p.on("--mode MODE", "Lighting mode: six_axis or bent_ao") { |v| mode_opt = v }
         p.on("--size WxHxD", "Override output dimensions (WxHxD)") { |v| size_opt = v }
         p.on("--format FMT", "Volume format: png or ktx2") { |v| format_opt = v }
@@ -299,6 +305,7 @@ module Prism
       return 0 if help_shown
 
       mode_val = mode_opt
+      padding_val = padding_opt
       fmt_override = format_opt.try { |s| Luster::Format.parse(s) }
       dims_override = size_opt.try do |s|
         d = Bake::Recipe.parse_dimensions(s)
@@ -307,7 +314,23 @@ module Prism
       end
 
       recipes = [] of Volume::Recipe
-      if pname = preset_opt
+      if mpath = mesh_opt
+        out_dims = dims_override || [32, 32, 32]
+        mname = File.basename(mpath, File.extname(mpath))
+        recipes << Volume::Recipe.new(
+          name: mname,
+          source_mesh: mpath,
+          exclude_materials: exclude_materials,
+          voxel_padding: padding_val || 0.05,
+          source_dimensions: out_dims,
+          output_dimensions: out_dims,
+          mode: mode_val || "six_axis",
+          format: fmt_override || Luster::Format::PNG,
+          emit_scatter_lut: false,
+          emit_gdshaderinc: !no_include,
+          emit_godot_import: emit_import
+        )
+      elsif pname = preset_opt
         src_dims = Bake::Presets.default_dimensions(pname)
         recipes << Volume::Recipe.new(
           name: pname,
@@ -321,18 +344,18 @@ module Prism
           emit_godot_import: emit_import
         )
       elsif positional.empty?
-        raise ValidationError.new("Specify a *.vol.yml recipe path/directory or --preset NAME")
+        raise ValidationError.new("Specify a *.vol.yml recipe path/directory, --preset NAME, or --mesh PATH")
       else
         positional.each do |target|
           if File.file?(target)
             r = Volume::Recipe.load_file(target)
-            recipes << override_volume_recipe(r, dims_override, mode_val, fmt_override, no_lut ? false : nil, no_include ? false : nil, emit_import ? true : nil)
+            recipes << override_volume_recipe(r, dims_override, mode_val, fmt_override, no_lut ? false : nil, no_include ? false : nil, emit_import ? true : nil, exclude_materials, padding_val)
           elsif Dir.exists?(target)
             files = Dir.glob(File.join(target, "**", "*.vol.{yml,yaml}")).sort!
             raise ValidationError.new("No *.vol.yml files found under '#{target}'") if files.empty?
             files.each do |f|
               r = Volume::Recipe.load_file(f)
-              recipes << override_volume_recipe(r, dims_override, mode_val, fmt_override, no_lut ? false : nil, no_include ? false : nil, emit_import ? true : nil)
+              recipes << override_volume_recipe(r, dims_override, mode_val, fmt_override, no_lut ? false : nil, no_include ? false : nil, emit_import ? true : nil, exclude_materials, padding_val)
             end
           elsif Bake::Presets.exists?(target)
             src_dims = Bake::Presets.default_dimensions(target)
@@ -465,6 +488,9 @@ module Prism
       format_opt : String? = nil
       ktx2_mode_opt : String? = nil
       ktx2_quality_opt : Int32? = nil
+      emit_sky_cubemap = false
+      sky_face_size_opt : Int32? = nil
+      no_sky_mips = false
       emit_import = false
       res_root_opt : String? = nil
       jobs = Parallel.default_jobs
@@ -478,6 +504,9 @@ module Prism
         p.on("--ktx2-mode MODE", "HDR KTX2 encoding mode: uastc_hdr_4x4 or uastc_hdr_6x6i") { |v| ktx2_mode_opt = v }
         p.on("--ktx2-quality Q", "HDR KTX2 quality 1..100 (default 85)") { |v| ktx2_quality_opt = v.to_i32 }
         p.on("--emit-brdf-lut", "Bake split-sum GGX BRDF integration LUT") { emit_brdf = true }
+        p.on("--emit-sky-cubemap", "Bake 6-face procedural/converted HDR skybox cubemap KTX2") { emit_sky_cubemap = true }
+        p.on("--sky-face-size N", "Sky cubemap face resolution in pixels (default 1024)") { |v| sky_face_size_opt = v.to_i32 }
+        p.on("--no-sky-mips", "Skip generating mipmaps on the sky cubemap") { no_sky_mips = true }
         p.on("--emit-include DIR", "Write matching .gdshaderinc helper into DIR") { |v| include_opt = v }
         p.on("--no-include", "Skip writing .gdshaderinc helper") { no_include = true }
         p.on("--emit-import", "Write Godot 4 .import sidecars") { emit_import = true }
@@ -490,6 +519,7 @@ module Prism
       fmt_override = format_opt.try { |s| Luster::Format.parse(s) }
       ktx2_mode_override = ktx2_mode_opt.try { |s| Luster::Ktx2Mode.parse(s) }
       ktx2_quality_override = ktx2_quality_opt
+      sky_face_size_override = sky_face_size_opt
       preset_val = preset_opt
       include_val = include_opt
       res_root_val = res_root_opt
@@ -503,7 +533,10 @@ module Prism
           emit_gdshaderinc: !no_include,
           emit_godot_import: emit_import,
           ktx2_mode: ktx2_mode_override,
-          ktx2_quality: ktx2_quality_override || 85
+          ktx2_quality: ktx2_quality_override || 85,
+          emit_sky_cubemap: emit_sky_cubemap,
+          sky_face_size: sky_face_size_override || 1024,
+          sky_mips: !no_sky_mips
         )
       elsif positional.empty?
         raise ValidationError.new("Specify an *.ibl.yml recipe path or --preset NAME")
@@ -511,13 +544,35 @@ module Prism
         positional.each do |target|
           if File.file?(target)
             r = IBL::Recipe.load_file(target)
-            recipes << override_ibl_recipe(r, fmt_override, emit_brdf ? true : nil, no_include ? false : nil, emit_import ? true : nil, ktx2_mode_override, ktx2_quality_override)
+            recipes << override_ibl_recipe(
+              r,
+              fmt_override,
+              emit_brdf ? true : nil,
+              no_include ? false : nil,
+              emit_import ? true : nil,
+              ktx2_mode_override,
+              ktx2_quality_override,
+              emit_sky_cubemap ? true : nil,
+              sky_face_size_override,
+              no_sky_mips ? false : nil
+            )
           elsif Dir.exists?(target)
             files = Dir.glob(File.join(target, "**", "*.ibl.{yml,yaml}")).sort!
             raise ValidationError.new("No *.ibl.yml files found under '#{target}'") if files.empty?
             files.each do |f|
               r = IBL::Recipe.load_file(f)
-              recipes << override_ibl_recipe(r, fmt_override, emit_brdf ? true : nil, no_include ? false : nil, emit_import ? true : nil, ktx2_mode_override, ktx2_quality_override)
+              recipes << override_ibl_recipe(
+                r,
+                fmt_override,
+                emit_brdf ? true : nil,
+                no_include ? false : nil,
+                emit_import ? true : nil,
+                ktx2_mode_override,
+                ktx2_quality_override,
+                emit_sky_cubemap ? true : nil,
+                sky_face_size_override,
+                no_sky_mips ? false : nil
+              )
             end
           elsif IBL::Recipe::PRESET_NAMES.includes?(target.strip.downcase)
             recipes << IBL::Recipe.preset(
@@ -527,7 +582,10 @@ module Prism
               emit_gdshaderinc: !no_include,
               emit_godot_import: emit_import,
               ktx2_mode: ktx2_mode_override,
-              ktx2_quality: ktx2_quality_override || 85
+              ktx2_quality: ktx2_quality_override || 85,
+              emit_sky_cubemap: emit_sky_cubemap,
+              sky_face_size: sky_face_size_override || 1024,
+              sky_mips: !no_sky_mips
             )
           else
             raise ValidationError.new("IBL recipe or preset not found: '#{target}'")
@@ -544,6 +602,9 @@ module Prism
       else
         results.each do |res|
           stdout.puts "Baked IBL '#{res.name}' (#{res.format}) -> #{res.irradiance_path}, #{res.radiance_path} (#{format_bytes(res.total_disk_bytes)}, #{res.elapsed_ms}ms)"
+          if sp = res.sky_cubemap_path
+            stdout.puts "  sky:     #{sp}"
+          end
           if bp = res.brdf_lut_path
             stdout.puts "  brdf:    #{bp}"
           end
@@ -676,6 +737,14 @@ module Prism
         p.on("--check-hdr-output", "Warn on [0.0, 1.0] clamps of EMISSION/COLOR for Godot 4.7 HDR Output") { opts.check_hdr_output = true }
         p.on("--forbid-baked-branch", "Error if unspecialized use_baked_* flags exist") { opts.forbid_runtime_baked_branch = true }
         p.on("--forbid-duplicate-helpers", "Warn on duplicate helper function bodies across shaders") { opts.forbid_duplicate_helpers = true }
+        p.on("--require-uniform NAME", "Require a uniform declaration (repeatable)") do |v|
+          name = v.strip
+          opts.require_uniforms << name unless name.empty? || opts.require_uniforms.includes?(name)
+        end
+        p.on("--require-global-uniform NAME", "Require a global uniform declaration (repeatable)") do |v|
+          name = v.strip
+          opts.require_global_uniforms << name unless name.empty? || opts.require_global_uniforms.includes?(name)
+        end
         p.on("--validate-godot", "Validate shaders against headless Godot 4 compiler") { validate_godot = true }
         p.on("--godot-bin PATH", "Path to Godot 4 binary for --validate-godot") { |v| godot_bin_opt = v; validate_godot = true }
         p.on("--res-root DIR", "Godot project root for --validate-godot") { |v| res_root_opt = v }
@@ -860,15 +929,26 @@ module Prism
       emit_lut : Bool?,
       emit_inc : Bool?,
       emit_imp : Bool?,
+      exclude_materials : Array(String) = [] of String,
+      voxel_padding : Float64? = nil,
     ) : Volume::Recipe
-      return base if dims.nil? && mode.nil? && fmt.nil? && emit_lut.nil? && emit_inc.nil? && emit_imp.nil?
+      return base if dims.nil? && mode.nil? && fmt.nil? && emit_lut.nil? && emit_inc.nil? && emit_imp.nil? && exclude_materials.empty? && voxel_padding.nil?
+      merged_excl = exclude_materials.empty? ? base.exclude_materials : (base.exclude_materials + exclude_materials).uniq
+      out_dims = dims || base.output_dimensions
+      src_dims = (base.source_mesh && dims) ? dims : base.source_dimensions
       Volume::Recipe.new(
         name: base.name,
         source_volume: base.source_volume,
         preset: base.preset,
-        source_dimensions: base.source_dimensions,
+        source_mesh: base.source_mesh,
+        exclude_materials: merged_excl,
+        voxel_padding: voxel_padding || base.voxel_padding,
+        shell_thickness: base.shell_thickness,
+        ray_bias_voxels: base.ray_bias_voxels,
+        wrap_mode: base.wrap_mode,
+        source_dimensions: src_dims,
         source_slice_layout: base.source_slice_layout,
-        output_dimensions: dims || base.output_dimensions,
+        output_dimensions: out_dims,
         output_slice_layout: dims ? nil : base.output_slice_layout,
         mode: mode || base.mode,
         density_weights: base.density_weights,
@@ -924,8 +1004,11 @@ module Prism
       emit_imp : Bool?,
       ktx2_mode : Luster::Ktx2Mode? = nil,
       ktx2_quality : Int32? = nil,
+      emit_sky_cubemap : Bool? = nil,
+      sky_face_size : Int32? = nil,
+      sky_mips : Bool? = nil,
     ) : IBL::Recipe
-      return base if fmt.nil? && emit_brdf.nil? && emit_inc.nil? && emit_imp.nil? && ktx2_mode.nil? && ktx2_quality.nil?
+      return base if fmt.nil? && emit_brdf.nil? && emit_inc.nil? && emit_imp.nil? && ktx2_mode.nil? && ktx2_quality.nil? && emit_sky_cubemap.nil? && sky_face_size.nil? && sky_mips.nil?
       IBL::Recipe.new(
         name: base.name,
         preset: base.preset,
@@ -946,6 +1029,12 @@ module Prism
         emit_brdf_lut: emit_brdf.nil? ? base.emit_brdf_lut? : emit_brdf,
         emit_gdshaderinc: emit_inc.nil? ? base.emit_gdshaderinc? : emit_inc,
         emit_godot_import: emit_imp.nil? ? base.emit_godot_import? : emit_imp,
+        emit_sky_cubemap: emit_sky_cubemap.nil? ? base.emit_sky_cubemap? : emit_sky_cubemap,
+        sky_face_size: sky_face_size || base.sky_face_size,
+        sky_mips: sky_mips.nil? ? base.sky_mips? : sky_mips,
+        sky_format: base.sky_format,
+        sky_ktx2_mode: base.sky_ktx2_mode,
+        star_density_scale: base.star_density_scale,
         nebula_primary: base.nebula_primary,
         nebula_secondary: base.nebula_secondary,
         nebula_intensity: base.nebula_intensity,

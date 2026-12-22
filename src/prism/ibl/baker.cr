@@ -14,6 +14,8 @@ module Prism
       getter irradiance_path : String
       getter radiance_path : String
       getter brdf_lut_path : String?
+      getter sky_cubemap_path : String?
+      getter sky_face_size : Int32?
       getter include_path : String?
       getter import_paths : Array(String)
       getter sh_coeffs : Array(Array(Float64))
@@ -38,6 +40,8 @@ module Prism
         @total_disk_bytes : Int64,
         @total_vram_bytes : Int64,
         @elapsed_ms : Float64,
+        @sky_cubemap_path : String? = nil,
+        @sky_face_size : Int32? = nil,
       )
       end
     end
@@ -223,6 +227,104 @@ module Prism
         img
       end
 
+      # Renders a 6-face HDR procedural space sky cubemap matching `sky_cubemap_bake.glsl`.
+      # Preserves `dust_transmission` in the alpha channel (`[0.05, 1.0]`).
+      def self.render_space_sky_cubemap(
+        recipe : Recipe,
+        jobs : Int32 = Parallel.default_jobs,
+      ) : Luster::Cubemap
+        face_size = recipe.sky_face_size
+        faces = Array(Luster::Image).new(6) { Luster::Image.new(face_size, face_size, Luster::ColorSpace::Linear) }
+
+        pr = recipe.nebula_primary
+        sr = recipe.nebula_secondary
+        neb_int = recipe.nebula_intensity
+        dust_str = recipe.dust_lane_strength
+        pb = recipe.planet_bounce_color
+        seed = recipe.sky_seed
+        star_scale = Math.max(recipe.star_density_scale, 0.0)
+        seed_off_x = seed * 1.71
+        seed_off_y = seed * 0.93
+        seed_off_z = seed * 2.37
+        px_rad = 1.6 / face_size.to_f64
+        inv_face = 1.0 / face_size.to_f64
+
+        Parallel.each_index(6 * face_size, jobs: jobs) do |global_row|
+          face_idx = global_row // face_size
+          py = global_row % face_size
+          pix = faces[face_idx].pixels
+          cv = (py.to_f64 + 0.5) * inv_face * 2.0 - 1.0
+          row_base = py * face_size * 4
+
+          face_size.times do |px|
+            cu = (px.to_f64 + 0.5) * inv_face * 2.0 - 1.0
+            dx, dy, dz = Luster::Transforms::Sky.face_uv_to_dir(face_idx, cu, cv)
+
+            gal_lat = dy * 0.72 + dx * 0.42 - dz * 0.24
+            npx = dx * 2.4 + seed_off_x
+            npy = dy * 2.4 + seed_off_y
+            npz = dz * 2.4 + seed_off_z
+
+            wx = sky_gnoise3(npx * 1.35, npy * 1.35, npz * 1.35) * 0.72
+            wy = sky_gnoise3(npx * 1.35 + 8.1, npy * 1.35 - 4.3, npz * 1.35 + 12.7) * 0.72
+            wz = sky_gnoise3(npx * 1.35 - 5.9, npy * 1.35 + 9.7, npz * 1.35 + 3.4) * 0.72
+
+            n1 = sky_fbm6(npx + wx, npy + wy, npz + wz)
+            n2 = sky_fbm6(dx * 4.8 - wx * 1.1 + seed_off_x * 1.45, dy * 4.8 - wy * 1.1 + seed_off_y * 1.45, dz * 4.8 - wz * 1.1 + seed_off_z * 1.45)
+            filaments = sky_ridged_fbm5(dx * 3.6 + wx * 1.35 + seed_off_x * 0.73, dy * 3.6 + wy * 1.35 + seed_off_y * 0.73, dz * 3.6 + wz * 1.35 + seed_off_z * 0.73)
+
+            gal_band = ::Math.exp(-(gal_lat + (n1 - 0.5) * 0.34).abs * 3.2)
+            milky_glow = ::Math.exp(-(gal_lat + wy * 0.18).abs * 6.5) * (0.45 + 0.55 * n1)
+
+            dust_f = sky_fbm6(dx * 6.2 + wx * 1.45 + seed * 2.1, dy * 6.2 + wy * 1.45 + seed * 2.1, dz * 6.2 + wz * 1.45 + seed * 2.1)
+            dark_lane = NoiseMath.smoothstep(0.40, 0.76, dust_f * 0.65 + (1.0 - filaments) * 0.35) *
+                        ::Math.exp(-(gal_lat + (n1 - 0.5) * 0.14).abs * 9.5) *
+                        dust_str
+
+            cloud_curtain = NoiseMath.smoothstep(0.36, 0.80, n1 * 0.58 + n2 * 0.42)
+            pillar_edge = NoiseMath.smoothstep(0.48, 0.88, filaments) * NoiseMath.smoothstep(0.28, 0.72, gal_band + n1 * 0.35)
+            accent = NoiseMath.smoothstep(0.46, 0.84, n2 * 0.55 + filaments * 0.45) * NoiseMath.smoothstep(0.32, 0.78, n1)
+
+            dl_neb = (1.0 - (dark_lane * 0.78).clamp(0.0, 0.88)) * neb_int
+            prim_w = gal_band * 0.54 + cloud_curtain * 0.56 + pillar_edge * 0.42
+            sec_w = accent * 0.72 + pillar_edge * 0.36
+            neb_r = (pr[0] * prim_w + sr[0] * sec_w) * dl_neb
+            neb_g = (pr[1] * prim_w + sr[1] * sec_w) * dl_neb
+            neb_b = (pr[2] * prim_w + sr[2] * sec_w) * dl_neb
+
+            mg_fade = milky_glow * 0.028 * (1.0 - (dark_lane * 0.70).clamp(0.0, 0.85))
+            bg_r = 0.0022 + pb[0] * (gal_band * 0.012) + NoiseMath.mix(pr[0], 0.35, 0.5) * mg_fade
+            bg_g = 0.0032 + pb[1] * (gal_band * 0.012) + NoiseMath.mix(pr[1], 0.44, 0.5) * mg_fade
+            bg_b = 0.0070 + pb[2] * (gal_band * 0.012) + NoiseMath.mix(pr[2], 0.62, 0.5) * mg_fade
+
+            dust_transmission = (1.0 - dark_lane * 0.72).clamp(0.05, 1.0)
+
+            s_r = 0.0
+            s_g = 0.0
+            s_b = 0.0
+            if star_scale > 0.0
+              l1r, l1g, l1b = sky_star_layer_aa(dx, dy, dz, 380.0, 0.966, 0.38, px_rad)
+              l2r, l2g, l2b = sky_star_layer_aa(dx, dy, dz, 235.0, 0.978, 0.82, px_rad)
+              l3r, l3g, l3b = sky_star_layer_aa(dx, dy, dz, 150.0, 0.986, 1.45, px_rad)
+              w1 = 0.30 + 0.70 * gal_band
+              w2 = 0.55 + 0.45 * gal_band
+              sf = dust_transmission * star_scale
+              s_r = (l1r * w1 + l2r * w2 + l3r) * sf
+              s_g = (l1g * w1 + l2g * w2 + l3g) * sf
+              s_b = (l1b * w1 + l2b * w2 + l3b) * sf
+            end
+
+            idx = row_base + px * 4
+            pix[idx] = Math.max(bg_r + neb_r + s_r, 0.0).to_f32
+            pix[idx + 1] = Math.max(bg_g + neb_g + s_g, 0.0).to_f32
+            pix[idx + 2] = Math.max(bg_b + neb_b + s_b, 0.0).to_f32
+            pix[idx + 3] = dust_transmission.to_f32
+          end
+        end
+
+        Luster::Cubemap.new(faces)
+      end
+
       def self.bake(
         recipe : Recipe,
         output_dir : String,
@@ -232,7 +334,38 @@ module Prism
         source_root : String? = nil,
       ) : IblResult
         started = Time.instant
-        source_img = render_source_sky(recipe, source_root: source_root, jobs: jobs)
+        sky_path : String? = nil
+        sky_vram = 0_i64
+        sky_disk = 0_i64
+        sky_cube : Luster::Cubemap? = nil
+        import_paths = [] of String
+
+        source_img = if recipe.emit_sky_cubemap?
+                       if recipe.source_sky
+                         loaded = render_source_sky(recipe, source_root: source_root, jobs: jobs)
+                         sky_cube = Luster::Transforms::Sky.equirect_to_cubemap(loaded, face_size: recipe.sky_face_size)
+                         loaded
+                       else
+                         cube = render_space_sky_cubemap(recipe, jobs: jobs)
+                         sky_cube = cube
+                         Luster::Transforms::Sky.cubemap_to_equirect(cube, width: recipe.source_width, height: recipe.source_height)
+                       end
+                     else
+                       render_source_sky(recipe, source_root: source_root, jobs: jobs)
+                     end
+
+        if cube = sky_cube
+          levels = recipe.sky_mips? ? Luster::Transforms::Mips.generate_cubemap(cube) : [cube.faces]
+          spath = File.expand_path(recipe.sky_filename, output_dir)
+          write_sky_cubemap(spath, levels, recipe.sky_format, recipe.sky_ktx2_mode, recipe.ktx2_quality)
+          sky_path = spath
+          sky_disk = File.size(spath).to_i64
+          sky_vram = estimate_sky_cubemap_vram(recipe, levels)
+          if recipe.emit_godot_import?
+            import_paths << Bake::GodotImport.write_hdr_ibl_import(spath, mipmaps: recipe.sky_mips?, res_root: res_root)
+          end
+        end
+
         sh = project_irradiance_sh(source_img)
         irr_img = render_irradiance_map(sh, recipe.irradiance_width, recipe.irradiance_height)
 
@@ -244,7 +377,6 @@ module Prism
         rad_mips = build_radiance_mips(recipe, source_img, jobs)
         write_hdr_image(rad_path, rad_mips, recipe.format, recipe.ktx2_mode, recipe.ktx2_quality)
 
-        import_paths = [] of String
         if recipe.emit_godot_import?
           import_paths << Bake::GodotImport.write_hdr_ibl_import(irr_path, mipmaps: false, res_root: res_root)
           import_paths << Bake::GodotImport.write_hdr_ibl_import(rad_path, mipmaps: true, res_root: res_root)
@@ -252,7 +384,7 @@ module Prism
 
         brdf_path : String? = nil
         brdf_vram = 0_i64
-        total_disk = File.size(irr_path).to_i64 + File.size(rad_path).to_i64
+        total_disk = File.size(irr_path).to_i64 + File.size(rad_path).to_i64 + sky_disk
 
         if recipe.emit_brdf_lut?
           brdf_img = render_brdf_lut(recipe.brdf_size, recipe.brdf_samples, jobs)
@@ -295,8 +427,10 @@ module Prism
           radiance_dimensions: [recipe.radiance_width, recipe.radiance_height],
           format: recipe.format.label,
           total_disk_bytes: total_disk,
-          total_vram_bytes: irr_vram + rad_vram + brdf_vram,
-          elapsed_ms: elapsed_ms
+          total_vram_bytes: irr_vram + rad_vram + brdf_vram + sky_vram,
+          elapsed_ms: elapsed_ms,
+          sky_cubemap_path: sky_path,
+          sky_face_size: sky_path ? recipe.sky_face_size : nil
         )
       end
 
@@ -602,6 +736,175 @@ module Prism
           rad_vram = (recipe.radiance_width.to_i64 * recipe.radiance_height.to_i64 * 8_i64 * 4_i64) // 3_i64
           {irr_vram, rad_vram}
         end
+      end
+
+      private def self.estimate_sky_cubemap_vram(recipe : Recipe, levels : Array(Array(Luster::Image))) : Int64
+        if km = recipe.sky_ktx2_mode
+          bw = km == Luster::Ktx2Mode::UastcHdr6x6i ? 6_i64 : 4_i64
+          levels.sum do |faces|
+            faces.sum do |face|
+              ((face.width.to_i64 + bw - 1) // bw) * ((face.height.to_i64 + bw - 1) // bw) * 16_i64
+            end
+          end
+        else
+          levels.sum do |faces|
+            faces.sum { |face| face.width.to_i64 * face.height.to_i64 * 8_i64 }
+          end
+        end
+      end
+
+      private def self.write_sky_cubemap(
+        path : String,
+        levels : Array(Array(Luster::Image)),
+        format : Luster::Format,
+        ktx2_mode : Luster::Ktx2Mode? = nil,
+        ktx2_quality : Int32 = 85,
+      ) : Nil
+        if format.ktx2? && (km = ktx2_mode)
+          Luster.atomic_write(path) do |io|
+            Luster::Codec::BasisU.encode_ktx2_hdr(levels, io, mode: km, quality: ktx2_quality, gen_mips: false)
+          end
+        else
+          Luster.write_gpu_container(
+            path,
+            levels,
+            format: format,
+            pixel_format: Luster::GPUPixelFormat::RGBA16F,
+            supercompression: Luster::Codec::KTX2::Supercompression::Zlib,
+            atomic: true
+          )
+        end
+      end
+
+      private def self.sky_hash33(px : Float64, py : Float64, pz : Float64) : {Float64, Float64, Float64}
+        dx = ::Math.sin(px * 127.1 + py * 311.7 + pz * 74.7) * 43758.5453123
+        dy = ::Math.sin(px * 269.5 + py * 183.3 + pz * 246.1) * 43758.5453123
+        dz = ::Math.sin(px * 113.5 + py * 271.9 + pz * 124.6) * 43758.5453123
+        {NoiseMath.fract(dx), NoiseMath.fract(dy), NoiseMath.fract(dz)}
+      end
+
+      private def self.sky_hash31(px : Float64, py : Float64, pz : Float64) : Float64
+        x = NoiseMath.fract(px * 443.897)
+        y = NoiseMath.fract(py * 441.423)
+        z = NoiseMath.fract(pz * 437.195)
+        d = x * (y + 19.19) + y * (z + 19.19) + z * (x + 19.19)
+        x += d
+        y += d
+        z += d
+        NoiseMath.fract((x + y) * z)
+      end
+
+      private def self.sky_grad_dot(cx : Float64, cy : Float64, cz : Float64, fx : Float64, fy : Float64, fz : Float64) : Float64
+        hx, hy, hz = sky_hash33(cx, cy, cz)
+        rx = hx * 2.0 - 1.0
+        ry = hy * 2.0 - 1.0
+        rz = hz * 2.0 - 1.0
+        len2 = rx * rx + ry * ry + rz * rz
+        if len2 > 1e-5
+          inv = 1.0 / ::Math.sqrt(len2)
+          rx * inv * fx + ry * inv * fy + rz * inv * fz
+        else
+          fy
+        end
+      end
+
+      private def self.sky_gnoise3(px : Float64, py : Float64, pz : Float64) : Float64
+        ix = px.floor
+        iy = py.floor
+        iz = pz.floor
+        fx = px - ix
+        fy = py - iy
+        fz = pz - iz
+
+        ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+        uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+        uz = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0)
+
+        n000 = sky_grad_dot(ix, iy, iz, fx, fy, fz)
+        n100 = sky_grad_dot(ix + 1.0, iy, iz, fx - 1.0, fy, fz)
+        n010 = sky_grad_dot(ix, iy + 1.0, iz, fx, fy - 1.0, fz)
+        n110 = sky_grad_dot(ix + 1.0, iy + 1.0, iz, fx - 1.0, fy - 1.0, fz)
+        n001 = sky_grad_dot(ix, iy, iz + 1.0, fx, fy, fz - 1.0)
+        n101 = sky_grad_dot(ix + 1.0, iy, iz + 1.0, fx - 1.0, fy, fz - 1.0)
+        n011 = sky_grad_dot(ix, iy + 1.0, iz + 1.0, fx, fy - 1.0, fz - 1.0)
+        n111 = sky_grad_dot(ix + 1.0, iy + 1.0, iz + 1.0, fx - 1.0, fy - 1.0, fz - 1.0)
+
+        nx00 = NoiseMath.mix(n000, n100, ux)
+        nx10 = NoiseMath.mix(n010, n110, ux)
+        nx01 = NoiseMath.mix(n001, n101, ux)
+        nx11 = NoiseMath.mix(n011, n111, ux)
+        NoiseMath.mix(NoiseMath.mix(nx00, nx10, uy), NoiseMath.mix(nx01, nx11, uy), uz) * 1.15
+      end
+
+      private def self.sky_fbm6(px : Float64, py : Float64, pz : Float64) : Float64
+        v = 0.0
+        a = 0.5
+        x = px
+        y = py
+        z = pz
+        6.times do
+          v += a * (sky_gnoise3(x, y, z) * 0.5 + 0.5)
+          x = x * 2.05 + 13.7
+          y = y * 2.05 - 7.3
+          z = z * 2.05 + 5.1
+          a *= 0.5
+        end
+        (v / 0.984375).clamp(0.0, 1.0)
+      end
+
+      private def self.sky_ridged_fbm5(px : Float64, py : Float64, pz : Float64) : Float64
+        sum = 0.0
+        amp = 0.5
+        weight = 1.0
+        x = px
+        y = py
+        z = pz
+        5.times do
+          n = 1.0 - sky_gnoise3(x, y, z).abs
+          n = n * n * weight
+          weight = (n * 1.85).clamp(0.15, 1.0)
+          sum += n * amp
+          x = x * 2.13 + 19.1
+          y = y * 2.13 + 3.7
+          z = z * 2.13 - 11.4
+          amp *= 0.5
+        end
+        (sum / 0.96875).clamp(0.0, 1.0)
+      end
+
+      private def self.sky_star_layer_aa(
+        dx : Float64,
+        dy : Float64,
+        dz : Float64,
+        scale : Float64,
+        threshold : Float64,
+        brightness : Float64,
+        px_rad : Float64,
+      ) : {Float64, Float64, Float64}
+        px = dx * scale
+        py = dy * scale
+        pz = dz * scale
+        cx = px.floor
+        cy = py.floor
+        cz = pz.floor
+        h = sky_hash31(cx, cy, cz)
+        return {0.0, 0.0, 0.0} if h < threshold
+
+        rx, ry, rz = sky_hash33(cx + 11.3, cy + 27.9, cz + 43.1)
+        fx = (px - cx - 0.5) - (rx - 0.5) * 0.60
+        fy = (py - cy - 0.5) - (ry - 0.5) * 0.60
+        fz = (pz - cz - 0.5) - (rz - 0.5) * 0.60
+        d = ::Math.sqrt(fx * fx + fy * fy + fz * fz)
+        r_soft = Math.max(0.09, px_rad * scale * 1.35)
+        core = 1.0 - NoiseMath.smoothstep(0.01, r_soft, d)
+        core = core * core
+        temp = sky_hash31(cx + 7.0, cy + 13.0, cz + 19.0)
+        lum = (0.40 + 0.60 * NoiseMath.fract(h * 93.7)) * core * brightness
+        {
+          NoiseMath.mix(0.68, 1.0, temp) * lum,
+          NoiseMath.mix(0.82, 0.88, temp) * lum,
+          NoiseMath.mix(1.0, 0.68, temp) * lum,
+        }
       end
 
       private def self.write_hdr_image(

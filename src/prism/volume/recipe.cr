@@ -6,11 +6,18 @@ require "../bake/recipe"
 module Prism
   module Volume
     class Recipe
-      MODES = Set{"six_axis", "bent_ao"}
+      MODES      = Set{"six_axis", "bent_ao"}
+      WRAP_MODES = Set{"periodic", "clamp"}
 
       getter name : String
       getter source_volume : String?
+      getter source_mesh : String?
       getter preset : String?
+      getter exclude_materials : Array(String)
+      getter voxel_padding : Float64
+      getter shell_thickness : Int32
+      getter ray_bias_voxels : Float64
+      getter wrap_mode : String
       getter source_dimensions : Array(Int32)
       getter source_slice_layout : {Int32, Int32}?
       getter output_dimensions : Array(Int32)
@@ -41,6 +48,12 @@ module Prism
         @name : String = "volume_lighting",
         @source_volume : String? = nil,
         preset : String? = nil,
+        @source_mesh : String? = nil,
+        @exclude_materials : Array(String) = [] of String,
+        @voxel_padding : Float64 = 0.05,
+        @shell_thickness : Int32 = 0,
+        @ray_bias_voxels : Float64 = 1.25,
+        wrap_mode : String? = nil,
         @source_dimensions : Array(Int32) = [64, 64, 64],
         @source_slice_layout : {Int32, Int32}? = nil,
         @output_dimensions : Array(Int32) = [32, 32, 32],
@@ -62,20 +75,36 @@ module Prism
         @hg_blend : Float64 = 0.72,
         @scatter_lut_size : {Int32, Int32} = {128, 32},
         @format : Luster::Format = Luster::Format::PNG,
-        @emit_scatter_lut : Bool = true,
+        emit_scatter_lut : Bool? = nil,
         @emit_gdshaderinc : Bool = true,
         @emit_godot_import : Bool = false,
         @vram_compress : Bool = true,
       )
         @preset = preset.try(&.strip.downcase)
-        if @source_volume.nil? && @preset.nil?
-          raise ValidationError.new("Volume recipe '#{@name}' must specify either 'source_volume' or 'preset'")
+        source_count = (@source_volume ? 1 : 0) + (@preset ? 1 : 0) + (@source_mesh ? 1 : 0)
+        if source_count == 0
+          raise ValidationError.new("Volume recipe '#{@name}' must specify one of 'source_volume', 'preset', or 'source_mesh'")
+        end
+        if source_count > 1
+          raise ValidationError.new("Volume recipe '#{@name}' must specify only one of 'source_volume', 'preset', or 'source_mesh'")
         end
         if pr = @preset
           unless Bake::Presets.exists?(pr) && Bake::Presets.default_dimensions(pr).size == 3
             raise ValidationError.new("Volume recipe '#{@name}' preset '#{pr}' is not a supported 3D preset")
           end
         end
+
+        norm_wrap = (wrap_mode || (@source_mesh ? "clamp" : "periodic")).strip.downcase
+        unless WRAP_MODES.includes?(norm_wrap)
+          raise ValidationError.new("Unsupported volume wrap_mode '#{norm_wrap}' (expected one of: #{WRAP_MODES.to_a.sort!.join(", ")})")
+        end
+        @wrap_mode = norm_wrap
+
+        raise ValidationError.new("voxel_padding must be >= 0") if @voxel_padding < 0.0
+        raise ValidationError.new("shell_thickness must be >= 0") if @shell_thickness < 0
+        raise ValidationError.new("ray_bias_voxels must be >= 0") if @ray_bias_voxels < 0.0
+
+        @emit_scatter_lut = emit_scatter_lut.nil? ? @source_mesh.nil? : emit_scatter_lut
 
         norm_mode = mode.strip.downcase
         unless MODES.includes?(norm_mode)
@@ -187,10 +216,16 @@ module Prism
         default_name = File.basename(path).sub(/\.vol\.ya?ml$/i, "").sub(/\.ya?ml$/i, "")
         name = h["name"]?.try(&.as_s?) || default_name
         src_vol = h["source_volume"]?.try(&.as_s?)
+        src_mesh = h["source_mesh"]?.try(&.as_s?)
         preset = h["preset"]?.try(&.as_s?)
+        exclude_mats = parse_string_array(h["exclude_materials"]?, "exclude_materials in '#{name}'")
+        wrap_mode = h["wrap_mode"]?.try(&.as_s?)
+        emit_lut_node = h["emit_scatter_lut"]?
+        emit_lut_opt = emit_lut_node ? emit_lut_node.as_bool? : nil
 
-        src_dims = parse_dims3(h["source_dimensions"]?, [64, 64, 64], "source_dimensions in '#{name}'")
         out_dims = parse_dims3(h["output_dimensions"]?, [32, 32, 32], "output_dimensions in '#{name}'")
+        default_src_dims = src_mesh ? out_dims.dup : [64, 64, 64]
+        src_dims = parse_dims3(h["source_dimensions"]?, default_src_dims, "source_dimensions in '#{name}'")
         src_layout = parse_layout2(h["source_slice_layout"]?, "source_slice_layout in '#{name}'")
         out_layout = parse_layout2(h["output_slice_layout"]?, "output_slice_layout in '#{name}'")
 
@@ -203,6 +238,12 @@ module Prism
           name: name,
           source_volume: src_vol,
           preset: preset,
+          source_mesh: src_mesh,
+          exclude_materials: exclude_mats,
+          voxel_padding: parse_num(h["voxel_padding"]?, 0.05),
+          shell_thickness: h["shell_thickness"]?.try(&.as_i?) || 0,
+          ray_bias_voxels: parse_num(h["ray_bias_voxels"]?, 1.25),
+          wrap_mode: wrap_mode,
           source_dimensions: src_dims,
           source_slice_layout: src_layout,
           output_dimensions: out_dims,
@@ -224,7 +265,7 @@ module Prism
           hg_blend: parse_num(h["hg_blend"]?, 0.72),
           scatter_lut_size: parse_size2(h["scatter_lut_size"]?, {128, 32}, "scatter_lut_size in '#{name}'"),
           format: fmt,
-          emit_scatter_lut: bool_opt(h["emit_scatter_lut"]?, true),
+          emit_scatter_lut: emit_lut_opt,
           emit_gdshaderinc: bool_opt(h["emit_gdshaderinc"]?, true),
           emit_godot_import: bool_opt(h["emit_godot_import"]?, false),
           vram_compress: bool_opt(h["vram_compress"]?, true)
@@ -248,6 +289,12 @@ module Prism
         return default unless node
         b = node.as_bool?
         b.nil? ? default : b
+      end
+
+      private def self.parse_string_array(node : YAML::Any?, label : String) : Array(String)
+        return [] of String unless node
+        arr = node.as_a? || raise ValidationError.new("#{label} must be an array of strings")
+        arr.map { |item| item.as_s? || raise ValidationError.new("Invalid string entry in #{label}") }
       end
 
       private def self.parse_dims3(node : YAML::Any?, default : Array(Int32), label : String) : Array(Int32)

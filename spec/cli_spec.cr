@@ -75,6 +75,80 @@ describe Prism::CLI do
       inspect_out = IO::Memory.new
       Prism::CLI.run(["inspect", cooked_dir, "--json"], stdout: inspect_out, stderr: err_io).should eq(0)
       inspect_out.to_s.should contain("\"total_shaders\":1")
+
+      # Required uniform and global uniform assertions
+      contract_path = File.join(dir, "contract.gdshader")
+      File.write(contract_path, <<-GD)
+        shader_type spatial;
+        global uniform vec3 world_origin_offset;
+        uniform float wetness = 0.0;
+        void fragment() {
+        \tALBEDO = world_origin_offset * wetness;
+        }
+        GD
+      contract_ok = IO::Memory.new
+      Prism::CLI.run([
+        "check", contract_path,
+        "--require-uniform", "wetness",
+        "--require-global-uniform", "world_origin_offset",
+        "--json",
+      ], stdout: contract_ok, stderr: err_io).should eq(0)
+      contract_ok.to_s.should contain("\"global_uniform_names\":[\"world_origin_offset\"]")
+
+      contract_fail = IO::Memory.new
+      Prism::CLI.run([
+        "check", contract_path,
+        "--require-global-uniform", "wetness",
+        "--json",
+      ], stdout: contract_fail, stderr: err_io).should eq(2)
+      contract_fail.to_s.should contain("shader.missing_global_uniform")
+
+      # Campaign skybox cubemap emission in prism ibl
+      sky_ibl_dir = File.join(dir, "sky_ibl")
+      sky_out = IO::Memory.new
+      Prism::CLI.run([
+        "ibl", "--preset", "deep_space",
+        "--emit-sky-cubemap", "--sky-face-size", "16",
+        "-o", sky_ibl_dir,
+        "--json",
+      ], stdout: sky_out, stderr: err_io).should eq(0)
+      sky_out.to_s.should contain("\"sky_cubemap_path\":")
+      File.file?(File.join(sky_ibl_dir, "deep_space_sky.ktx2")).should be_true
+
+      # Mesh-voxelized 3D crevice occlusion via prism vol --mesh
+      tri_glb = File.join(dir, "tri.glb")
+      tri_bin = IO::Memory.new
+      [0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32].each do |f|
+        IO::ByteFormat::LittleEndian.encode(f, tri_bin)
+      end
+      tri_slice = tri_bin.to_slice
+      tri_json = %({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"buffers":[{"byteLength":#{tri_slice.size}}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":#{tri_slice.size}}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]})
+      jbytes = tri_json.to_slice
+      jpad = (4 - (jbytes.size % 4)) % 4
+      total = 12 + 8 + jbytes.size + jpad + 8 + tri_slice.size
+      File.open(tri_glb, "wb") do |io|
+        IO::ByteFormat::LittleEndian.encode(Prism::Volume::MeshLoader::GLB_MAGIC, io)
+        IO::ByteFormat::LittleEndian.encode(2_u32, io)
+        IO::ByteFormat::LittleEndian.encode(total.to_u32, io)
+        IO::ByteFormat::LittleEndian.encode((jbytes.size + jpad).to_u32, io)
+        IO::ByteFormat::LittleEndian.encode(Prism::Volume::MeshLoader::GLB_CHUNK_JSON, io)
+        io.write(jbytes)
+        jpad.times { io.write_byte(0x20_u8) }
+        IO::ByteFormat::LittleEndian.encode(tri_slice.size.to_u32, io)
+        IO::ByteFormat::LittleEndian.encode(Prism::Volume::MeshLoader::GLB_CHUNK_BIN, io)
+        io.write(tri_slice)
+      end
+      mesh_vol_dir = File.join(dir, "mesh_vol")
+      mesh_vol_out = IO::Memory.new
+      Prism::CLI.run([
+        "vol", "--mesh", tri_glb,
+        "--size", "8x8x8",
+        "-o", mesh_vol_dir,
+        "--json",
+      ], stdout: mesh_vol_out, stderr: err_io).should eq(0)
+      mesh_vol_out.to_s.should contain("\"bounds_min\":")
+      mesh_vol_out.to_s.should contain("\"bounds_max\":")
+      File.file?(File.join(mesh_vol_dir, "tri_vol.gdshaderinc")).should be_true
     end
   end
 end

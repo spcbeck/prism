@@ -62,4 +62,34 @@ describe Prism::Shader::Checker do
     strict_rep = Prism::Shader::Checker.check_metrics([m], Prism::Shader::CheckOptions.new(profile: "mobile", strict: true))
     strict_rep.passed?.should be_false
   end
+
+  it "enforces required regular and global uniform declarations" do
+    src = <<-GD
+      shader_type spatial;
+      global uniform vec3 world_origin_offset;
+      uniform float wetness = 0.0;
+      void fragment() {
+      \tALBEDO = world_origin_offset * wetness;
+      }
+      GD
+    m = Prism::Shader::Analyzer.analyze_source(src, "surface.gdshader")
+
+    ok_opts = Prism::Shader::CheckOptions.new(
+      require_uniforms: ["wetness", "world_origin_offset"],
+      require_global_uniforms: ["world_origin_offset"]
+    )
+    ok_rep = Prism::Shader::Checker.check_metrics([m], ok_opts)
+    ok_rep.passed?.should be_true
+
+    # Non-global uniform fails require_global_uniforms, missing regular fails require_uniforms
+    bad_opts = Prism::Shader::CheckOptions.new(
+      require_uniforms: ["missing_flag"],
+      require_global_uniforms: ["wetness"]
+    )
+    bad_rep = Prism::Shader::Checker.check_metrics([m], bad_opts)
+    bad_rep.passed?.should be_false
+    rules = bad_rep.issues.map(&.rule)
+    rules.should contain("shader.missing_uniform")
+    rules.should contain("shader.missing_global_uniform")
+  end
 end

@@ -141,4 +141,64 @@ describe Prism::Shader::Cooker do
     cooked.should contain("float used_proto(float x) {")
     stripped.should contain("dead_ov")
   end
+
+  it "preserves line breaks when stripping dead helpers pulled in via #include" do
+    with_temp_dir do |dir|
+      inc_dir = File.join(dir, "include")
+      Dir.mkdir_p(inc_dir)
+
+      File.write(File.join(inc_dir, "atmo.gdshaderinc"), <<-GD)
+        // Generated atmo include
+        const float PRISM_ATMO_RADIUS = 6360.0;
+
+        // Unused helper
+        float atmo_dead(float x) {
+        \treturn x * 2.0;
+        }
+        GD
+
+      File.write(File.join(inc_dir, "vol.gdshaderinc"), <<-GD)
+        // Generated vol include
+        const vec3 PRISM_VOL_BOUNDS_MAX = vec3(1.0, 2.0, 3.0);
+
+        float vol_dead(vec3 p) {
+        \treturn length(p);
+        }
+        GD
+
+      src = <<-GD
+        shader_type spatial;
+        #include "atmo.gdshaderinc"
+        #include "vol.gdshaderinc"
+        global uniform vec3 world_origin_offset;
+        uniform float wetness = 0.0;
+        void fragment() {
+        \tALBEDO = (world_origin_offset * wetness + PRISM_VOL_BOUNDS_MAX) * (PRISM_ATMO_RADIUS * 0.0001);
+        }
+        GD
+
+      opts = Prism::Shader::CookOptions.new(
+        include_paths: [inc_dir],
+        strip_dead_helpers: true
+      )
+
+      cooked, _folded, stripped = Prism::Shader::Cooker.cook_source(src, File.join(dir, "scene.gdshader"), opts)
+      stripped.should contain("atmo_dead")
+      stripped.should contain("vol_dead")
+      cooked.should_not contain(";//")
+      cooked.should_not contain(";global uniform")
+      cooked.should contain("\nglobal uniform vec3 world_origin_offset;")
+
+      metrics = Prism::Shader::Analyzer.analyze_source(cooked, "scene.gdshader")
+      metrics.global_uniform_names.should contain("world_origin_offset")
+
+      check_opts = Prism::Shader::CheckOptions.new(
+        require_uniforms: ["wetness"],
+        require_global_uniforms: ["world_origin_offset"]
+      )
+      report = Prism::Shader::Checker.check_metrics([metrics], check_opts)
+      report.passed?.should be_true
+      report.issues.should be_empty
+    end
+  end
 end

@@ -24,6 +24,8 @@ module Prism
       property? check_hdr_output : Bool
       property? forbid_runtime_baked_branch : Bool
       property? forbid_duplicate_helpers : Bool
+      property require_uniforms : Array(String)
+      property require_global_uniforms : Array(String)
       property? strict : Bool
 
       def initialize(
@@ -45,6 +47,8 @@ module Prism
         @check_hdr_output : Bool = false,
         @forbid_runtime_baked_branch : Bool = false,
         @forbid_duplicate_helpers : Bool = false,
+        @require_uniforms : Array(String) = [] of String,
+        @require_global_uniforms : Array(String) = [] of String,
         @strict : Bool = false,
       )
         prof = @profile.try(&.downcase)
@@ -262,6 +266,28 @@ module Prism
               severity: Luster::Severity::Error,
               message: "Unspecialized runtime branch flag(s) present: #{m.use_baked_flags.join(", ")}"
             )
+          end
+
+          options.require_uniforms.each do |req|
+            unless m.uniform_names.includes?(req)
+              issues << Luster::AuditIssue.new(
+                path: m.path,
+                rule: "shader.missing_uniform",
+                severity: Luster::Severity::Error,
+                message: "Required uniform '#{req}' is not declared"
+              )
+            end
+          end
+
+          options.require_global_uniforms.each do |req|
+            unless m.global_uniform_names.includes?(req)
+              issues << Luster::AuditIssue.new(
+                path: m.path,
+                rule: "shader.missing_global_uniform",
+                severity: Luster::Severity::Error,
+                message: "Required global uniform '#{req}' is not declared"
+              )
+            end
           end
         end
 

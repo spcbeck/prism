@@ -14,6 +14,7 @@ module Prism
       getter uniforms : Int32
       getter instance_uniforms : Int32
       getter uniform_names : Array(String)
+      getter global_uniform_names : Array(String)
       getter samplers : Int32
       getter sampler3d_count : Int32
       getter varyings : Int32
@@ -40,6 +41,7 @@ module Prism
         @uniforms : Int32 = 0,
         @instance_uniforms : Int32 = 0,
         @uniform_names : Array(String) = [] of String,
+        @global_uniform_names : Array(String) = [] of String,
         @samplers : Int32 = 0,
         @sampler3d_count : Int32 = 0,
         @varyings : Int32 = 0,

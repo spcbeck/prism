@@ -152,4 +152,61 @@ describe Prism::IBL::Baker do
       end
     end
   end
+
+  it "bakes a 6-face RGBA16F KTX2 skybox cubemap preserving dust_transmission alpha and matching SH" do
+    with_temp_dir do |dir|
+      recipe = Prism::IBL::Recipe.new(
+        name: "sector_alpha",
+        preset: "nebula_violet",
+        source_width: 32,
+        source_height: 16,
+        irradiance_width: 16,
+        irradiance_height: 8,
+        radiance_width: 32,
+        radiance_height: 16,
+        radiance_samples: 8,
+        emit_sky_cubemap: true,
+        sky_face_size: 32,
+        sky_mips: true,
+        emit_brdf_lut: false,
+        emit_gdshaderinc: false,
+        emit_godot_import: true
+      )
+
+      res = Prism.bake_ibl(recipe, output_dir: dir, jobs: 2, res_root: dir)
+      sky_path = res.sky_cubemap_path.not_nil!
+      res.sky_face_size.should eq(32)
+      File.file?(sky_path).should be_true
+      File.read("#{sky_path}.import").should contain("mipmaps/generate=true")
+
+      info = Luster.inspect_file(sky_path)
+      info.format.should eq(Luster::Format::KTX2)
+      info.width.should eq(32)
+      info.height.should eq(32)
+      info.face_count.should eq(6)
+      info.mip_levels.should eq(6)
+
+      container = Luster.read_container(sky_path)
+      container.mip_levels.size.should eq(6)
+      container.mip_levels[0].size.should eq(6)
+
+      min_a = 1.0_f32
+      max_a = 0.0_f32
+      container.mip_levels[0].each do |face|
+        pix = face.pixels
+        (0...pix.size).step(4) do |i|
+          pix[i].should be >= 0.0_f32
+          pix[i + 1].should be >= 0.0_f32
+          pix[i + 2].should be >= 0.0_f32
+          a = pix[i + 3]
+          a.should be >= 0.049_f32
+          a.should be <= 1.001_f32
+          min_a = a if a < min_a
+          max_a = a if a > max_a
+        end
+      end
+      min_a.should be < max_a
+      res.sh_coeffs[0].any? { |c| c > 0.0 }.should be_true
+    end
+  end
 end

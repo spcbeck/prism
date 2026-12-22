@@ -25,6 +25,12 @@ module Prism
       getter? emit_brdf_lut : Bool
       getter? emit_gdshaderinc : Bool
       getter? emit_godot_import : Bool
+      getter? emit_sky_cubemap : Bool
+      getter sky_face_size : Int32
+      getter? sky_mips : Bool
+      getter sky_format : Luster::Format
+      getter sky_ktx2_mode : Luster::Ktx2Mode?
+      getter star_density_scale : Float64
       getter nebula_primary : {Float64, Float64, Float64}
       getter nebula_secondary : {Float64, Float64, Float64}
       getter nebula_intensity : Float64
@@ -55,6 +61,12 @@ module Prism
         @emit_brdf_lut : Bool = false,
         @emit_gdshaderinc : Bool = true,
         @emit_godot_import : Bool = false,
+        @emit_sky_cubemap : Bool = false,
+        @sky_face_size : Int32 = 1024,
+        @sky_mips : Bool = true,
+        @sky_format : Luster::Format = Luster::Format::KTX2,
+        @sky_ktx2_mode : Luster::Ktx2Mode? = nil,
+        @star_density_scale : Float64 = 1.0,
         @nebula_primary : {Float64, Float64, Float64} = {0.18, 0.30, 0.48},
         @nebula_secondary : {Float64, Float64, Float64} = {0.55, 0.30, 0.22},
         @nebula_intensity : Float64 = 0.42,
@@ -79,6 +91,20 @@ module Prism
         if @ktx2_quality < 1 || @ktx2_quality > 100
           raise ValidationError.new("IBL recipe '#{@name}' ktx2_quality must be in 1..100 (got #{@ktx2_quality})")
         end
+        unless @sky_format.gpu_container?
+          raise ValidationError.new("IBL recipe '#{@name}' sky_format must be ktx2 or dds (got #{@sky_format.label})")
+        end
+        if skm = @sky_ktx2_mode
+          unless @sky_format.ktx2?
+            raise ValidationError.new("IBL recipe '#{@name}' sky_ktx2_mode '#{skm.label}' requires sky_format: ktx2 (got #{@sky_format.label})")
+          end
+          unless skm.hdr?
+            raise ValidationError.new("IBL recipe '#{@name}' sky_ktx2_mode must be uastc_hdr_4x4 or uastc_hdr_6x6i (got '#{skm.label}')")
+          end
+        end
+        if @star_density_scale < 0.0
+          raise ValidationError.new("IBL recipe '#{@name}' star_density_scale must be >= 0 (got #{@star_density_scale})")
+        end
         validate_positive(@source_width, "source_width")
         validate_positive(@source_height, "source_height")
         validate_positive(@irradiance_width, "irradiance_width")
@@ -88,6 +114,7 @@ module Prism
         validate_positive(@radiance_samples, "radiance_samples")
         validate_positive(@brdf_size, "brdf_size")
         validate_positive(@brdf_samples, "brdf_samples")
+        validate_positive(@sky_face_size, "sky_face_size")
       end
 
       def irradiance_filename : String
@@ -106,6 +133,10 @@ module Prism
         "#{@name}_ibl.gdshaderinc"
       end
 
+      def sky_filename : String
+        "#{@name}_sky#{@sky_format.extension}"
+      end
+
       def self.preset(
         preset_name : String,
         format : Luster::Format = Luster::Format::HDR,
@@ -114,6 +145,12 @@ module Prism
         emit_godot_import : Bool = false,
         ktx2_mode : Luster::Ktx2Mode? = nil,
         ktx2_quality : Int32 = 85,
+        emit_sky_cubemap : Bool = false,
+        sky_face_size : Int32 = 1024,
+        sky_mips : Bool = true,
+        sky_format : Luster::Format = Luster::Format::KTX2,
+        sky_ktx2_mode : Luster::Ktx2Mode? = nil,
+        star_density_scale : Float64 = 1.0,
       ) : Recipe
         key = preset_name.strip.downcase
         defaults = preset_defaults(key)
@@ -126,6 +163,12 @@ module Prism
           emit_brdf_lut: emit_brdf_lut,
           emit_gdshaderinc: emit_gdshaderinc,
           emit_godot_import: emit_godot_import,
+          emit_sky_cubemap: emit_sky_cubemap,
+          sky_face_size: sky_face_size,
+          sky_mips: sky_mips,
+          sky_format: sky_format,
+          sky_ktx2_mode: sky_ktx2_mode,
+          star_density_scale: star_density_scale,
           nebula_primary: defaults[:nebula_primary],
           nebula_secondary: defaults[:nebula_secondary],
           nebula_intensity: defaults[:nebula_intensity],
@@ -154,6 +197,8 @@ module Prism
         fmt_str = root["format"]?.try(&.as_s?) || "hdr"
         ktx2_mode = root["ktx2_mode"]?.try(&.as_s?).try { |mode_str| Luster::Ktx2Mode.parse(mode_str) }
         ktx2_quality = root["ktx2_quality"]?.try(&.as_i?) || 85
+        sky_fmt_str = root["sky_format"]?.try(&.as_s?) || "ktx2"
+        sky_ktx2_mode = root["sky_ktx2_mode"]?.try(&.as_s?).try { |mode_str| Luster::Ktx2Mode.parse(mode_str) }
 
         new(
           name: name,
@@ -175,6 +220,12 @@ module Prism
           emit_brdf_lut: bool_opt(root["emit_brdf_lut"]?, false),
           emit_gdshaderinc: bool_opt(root["emit_gdshaderinc"]?, true),
           emit_godot_import: bool_opt(root["emit_godot_import"]?, false),
+          emit_sky_cubemap: bool_opt(root["emit_sky_cubemap"]?, false),
+          sky_face_size: root["sky_face_size"]?.try(&.as_i?) || 1024,
+          sky_mips: bool_opt(root["sky_mips"]?, true),
+          sky_format: Luster::Format.parse(sky_fmt_str),
+          sky_ktx2_mode: sky_ktx2_mode,
+          star_density_scale: parse_num(root["star_density_scale"]?, 1.0),
           nebula_primary: parse_vec3(root["nebula_primary"]?, defaults[:nebula_primary]),
           nebula_secondary: parse_vec3(root["nebula_secondary"]?, defaults[:nebula_secondary]),
           nebula_intensity: parse_num(root["nebula_intensity"]?, defaults[:nebula_intensity]),
