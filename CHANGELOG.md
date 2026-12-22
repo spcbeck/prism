@@ -4,6 +4,16 @@ All notable changes to `prism` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
+### Added
+* **Mesh-based volumetric voxelization (`Prism::Volume::MeshLoader`, `Voxelizer`, `Baker`, `Recipe`):** Added `source_mesh`, `exclude_materials`, `voxel_padding`, `shell_thickness`, `ray_bias_voxels`, and `wrap_mode` support for baking 3D volumetric textures from mesh geometry.
+* **Space sky cubemap emission (`Prism::IBL::Baker`, `Recipe`):** Added `emit_sky_cubemap`, `sky_face_size`, `sky_mips`, `sky_format`, `sky_ktx2_mode`, and `star_density_scale` options.
+* **Shader uniform requirement checks (`Prism::Shader::Checker`, `Analyzer`, `Metrics`):** Added `require_uniforms` and `require_global_uniforms` auditing and global uniform tracking.
+
+### Changed
+* **Dependencies:** Updated `luster` requirement to `~> 0.13.0`.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added
