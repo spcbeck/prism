@@ -4,6 +4,11 @@ All notable changes to `prism` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-23
+
+### Changed
+* Updated `luster` dependency constraint to `~> 0.15.0`.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added
